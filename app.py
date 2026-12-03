@@ -1,5 +1,5 @@
 # ================================================================
-# CHINESE SUBTITLE STUDIO V4 - DOWNLOAD BUTTON + NEW UI
+# CHINESE SUBTITLE STUDIO V7 - MYANMAR SRT DOWNLOAD FIX
 # GOOGLE COLAB + TESLA T4 GPU + CUDA 12
 # WHISPER LARGE-V3 + CLOUDFLARE QUICK TUNNEL
 # ONE CELL - ONE RUN
@@ -16,7 +16,7 @@ import urllib.request
 import traceback
 
 print("=" * 65)
-print("CHINESE SUBTITLE STUDIO V4")
+print("CHINESE SUBTITLE STUDIO V7")
 print("=" * 65)
 
 # ================================================================
@@ -31,7 +31,10 @@ packages = [
     "gradio==5.49.1",
     "nvidia-cublas-cu12",
     "nvidia-cudnn-cu12==9.*",
-    "opencc-python-reimplemented"
+    "opencc-python-reimplemented",
+    "deep-translator",
+    "transformers",
+    "sentencepiece"
 ]
 
 subprocess.check_call(
@@ -376,7 +379,8 @@ def generate_subtitle(
             ),
             srt_text,
             status_md,
-            base_name
+            base_name,
+            info.language
         )
 
     except Exception as error:
@@ -400,16 +404,397 @@ def save_edited(srt_text, base_name):
 
 
 # ================================================================
+# 7B. MYANMAR TRANSLATION ENGINE
+# ================================================================
+
+from concurrent.futures import ThreadPoolExecutor
+from deep_translator import GoogleTranslator
+
+ENGINE_GEMINI = "Gemini API (best quality, needs API key)"
+ENGINE_GOOGLE = "Google Translate (free, no key)"
+ENGINE_NLLB = "NLLB-200 (offline AI on GPU)"
+
+NLLB_NAME = "facebook/nllb-200-distilled-600M"
+NLLB_SRC = {
+    "zh": "zho_Hans",
+    "yue": "zho_Hant",
+    "en": "eng_Latn",
+    "th": "tha_Thai",
+    "ja": "jpn_Jpan",
+    "ko": "kor_Hang"
+}
+nllb_cache = {"tokenizer": None, "model": None}
+
+
+def parse_srt(text):
+    """Turn SRT text into a list of {timing, text} cues."""
+    text = text.replace("\r\n", "\n").replace("\ufeff", "").strip()
+    cues = []
+
+    for block in re.split(r"\n\s*\n", text):
+        lines = block.split("\n")
+
+        timing_index = None
+        for i, line in enumerate(lines):
+            if "-->" in line:
+                timing_index = i
+                break
+
+        if timing_index is None:
+            continue
+
+        content = " ".join(
+            l.strip() for l in lines[timing_index + 1:] if l.strip()
+        )
+
+        if content:
+            cues.append({
+                "timing": lines[timing_index].strip(),
+                "text": content
+            })
+
+    return cues
+
+
+def build_srt(cues, translated, bilingual):
+    blocks = []
+
+    for i, (cue, mm) in enumerate(zip(cues, translated), 1):
+        body = mm.strip()
+        if bilingual:
+            body = body + "\n" + cue["text"]
+        blocks.append(f"{i}\n{cue['timing']}\n{body}\n")
+
+    return "\n".join(blocks)
+
+
+def translate_google(texts, progress):
+    def one(text):
+        translator = GoogleTranslator(source="auto", target="my")
+        for attempt in range(4):
+            try:
+                result = translator.translate(text)
+                if result:
+                    return result
+            except Exception:
+                time.sleep(1.2 * (attempt + 1))
+        return text  # fallback: keep original line
+
+    results = []
+    total = len(texts)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i, out in enumerate(pool.map(one, texts), 1):
+            results.append(out)
+            progress(
+                0.05 + 0.85 * i / total,
+                desc=f"Translating {i}/{total}"
+            )
+
+    return results
+
+
+def translate_nllb(texts, lang_code, progress):
+    import torch
+    from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+    if nllb_cache["model"] is None:
+        progress(0.05, desc="Loading NLLB-200 model (first time only)...")
+        nllb_cache["tokenizer"] = AutoTokenizer.from_pretrained(NLLB_NAME)
+        nllb_cache["model"] = (
+            AutoModelForSeq2SeqLM
+            .from_pretrained(NLLB_NAME, torch_dtype=torch.float16)
+            .to("cuda")
+            .eval()
+        )
+
+    tok = nllb_cache["tokenizer"]
+    mdl = nllb_cache["model"]
+
+    tok.src_lang = NLLB_SRC.get(lang_code, "zho_Hans")
+    target_id = tok.convert_tokens_to_ids("mya_Mymr")
+
+    results = []
+    batch_size = 16
+
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start:start + batch_size]
+
+        enc = tok(
+            batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=128
+        ).to("cuda")
+
+        with torch.no_grad():
+            generated = mdl.generate(
+                **enc,
+                forced_bos_token_id=target_id,
+                max_new_tokens=160,
+                num_beams=4
+            )
+
+        results.extend(tok.batch_decode(generated, skip_special_tokens=True))
+
+        progress(
+            0.10 + 0.80 * min(1.0, (start + batch_size) / len(texts)),
+            desc=f"Translating {min(start + batch_size, len(texts))}/{len(texts)}"
+        )
+
+    return results
+
+
+GEMINI_LANG_NAMES = {
+    "zh": "Chinese", "yue": "Cantonese Chinese", "en": "English",
+    "th": "Thai", "ja": "Japanese", "ko": "Korean"
+}
+
+
+def _gemini_call(prompt, api_key, model_name):
+    """One Gemini REST call. Returns the response text."""
+    import json
+    import requests
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + model_name + ":generateContent"
+    )
+
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.3,
+            "responseMimeType": "application/json"
+        }
+    }
+
+    last_error = ""
+
+    for attempt in range(5):
+        response = requests.post(
+            url,
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json"
+            },
+            data=json.dumps(body),
+            timeout=120
+        )
+
+        if response.status_code == 200:
+            data = response.json()
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(part.get("text", "") for part in parts)
+
+        last_error = f"HTTP {response.status_code}: {response.text[:300]}"
+
+        if response.status_code in (400, 401, 403):
+            raise RuntimeError(
+                "Gemini rejected the request (check API key): " + last_error
+            )
+
+        if response.status_code == 404:
+            raise RuntimeError(
+                "Gemini model not found. Check the model name: " + last_error
+            )
+
+        # 429 / 5xx: wait and retry
+        time.sleep(5 * (attempt + 1))
+
+    raise RuntimeError("Gemini failed after retries. " + last_error)
+
+
+def _gemini_chunk(texts, src_name, api_key, model_name):
+    """Translate a chunk. Splits recursively if the output is malformed."""
+    import json
+
+    prompt = (
+        "You are a professional subtitle translator. Translate each subtitle "
+        f"line from {src_name} into natural, spoken Myanmar (Burmese, Unicode "
+        "script) that is easy to read quickly on screen. Keep names and terms "
+        "consistent. Do not merge, split, add or remove lines. Keep numbers "
+        "and proper names accurate.\n"
+        f"The input is a JSON array of {len(texts)} strings. Return ONLY a "
+        f"JSON array of exactly {len(texts)} translated strings, in the same "
+        "order.\n\n"
+        + json.dumps(texts, ensure_ascii=False)
+    )
+
+    try:
+        raw = _gemini_call(prompt, api_key, model_name)
+        raw = raw.strip()
+        raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
+        result = json.loads(raw)
+
+        if (
+            isinstance(result, list)
+            and len(result) == len(texts)
+            and all(isinstance(x, str) for x in result)
+        ):
+            return result
+    except RuntimeError:
+        raise  # key / model / quota problems: stop and show the message
+    except Exception:
+        pass
+
+    # malformed output: split and retry
+    if len(texts) == 1:
+        return texts  # keep original line as last resort
+
+    mid = len(texts) // 2
+    return (
+        _gemini_chunk(texts[:mid], src_name, api_key, model_name)
+        + _gemini_chunk(texts[mid:], src_name, api_key, model_name)
+    )
+
+
+def translate_gemini(texts, lang_code, api_key, model_name, progress):
+    src_name = GEMINI_LANG_NAMES.get(lang_code, "the source language")
+    chunk_size = 40
+
+    results = []
+
+    for start in range(0, len(texts), chunk_size):
+        chunk = texts[start:start + chunk_size]
+        results.extend(_gemini_chunk(chunk, src_name, api_key, model_name))
+
+        done = min(start + chunk_size, len(texts))
+        progress(
+            0.05 + 0.85 * done / len(texts),
+            desc=f"Gemini translating {done}/{len(texts)}"
+        )
+
+        time.sleep(0.5)  # be gentle with free-tier rate limits
+
+    return results
+
+
+def _mm_fail(msg):
+    """Show the failure reason inside the Myanmar card (not only a toast)."""
+    try:
+        gr.Warning(msg)
+    except Exception:
+        pass
+    return (
+        gr.skip(),
+        gr.skip(),
+        "### ❌ Myanmar translation failed\n" + msg,
+        gr.skip()
+    )
+
+
+def translate_srt(
+    srt_text,
+    base_name,
+    lang_code,
+    engine,
+    bilingual,
+    api_key="",
+    gemini_model="gemini-2.5-flash",
+    progress=gr.Progress()
+):
+    if not srt_text or not srt_text.strip():
+        return _mm_fail("Generate subtitles first (or paste SRT text).")
+
+    cues = parse_srt(srt_text)
+
+    if not cues:
+        return _mm_fail("Could not read any subtitle lines from the SRT text.")
+
+    texts = [c["text"] for c in cues]
+
+    try:
+        progress(0.02, desc="Starting translation...")
+
+        if engine == ENGINE_GEMINI:
+            key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+            if not key:
+                raise gr.Error("Please enter your Gemini API key.")
+            translated = translate_gemini(
+                texts, lang_code, key,
+                (gemini_model or "gemini-2.5-flash").strip(), progress
+            )
+        elif engine == ENGINE_NLLB:
+            translated = translate_nllb(texts, lang_code, progress)
+        else:
+            translated = translate_google(texts, progress)
+
+        mm_srt = build_srt(cues, translated, bilingual)
+
+        path = write_srt(mm_srt, (base_name or "subtitle") + "_myanmar")
+
+    except Exception as error:
+        traceback.print_exc()
+        return _mm_fail(getattr(error, "message", None) or str(error))
+
+    progress(1.0, desc="Translation completed!")
+
+    status_md = (
+        "### ✅ Myanmar translation completed!\n"
+        f"- **Lines translated:** {len(cues)}\n"
+        f"- **Engine:** {engine}\n"
+        f"- **Bilingual:** {'Yes' if bilingual else 'No'}\n"
+        f"- **File:** `{os.path.basename(path)}`"
+    )
+
+    return (
+        gr.DownloadButton(
+            label="⬇️  DOWNLOAD MYANMAR SRT",
+            value=path,
+            visible=True,
+            interactive=True
+        ),
+        mm_srt,
+        status_md,
+        path
+    )
+
+
+def maybe_translate(
+    auto_flag,
+    srt_text,
+    base_name,
+    lang_code,
+    engine,
+    bilingual,
+    api_key="",
+    gemini_model="gemini-2.5-flash",
+    progress=gr.Progress()
+):
+    """Runs right after generation when 'auto translate' is ticked."""
+    if not auto_flag:
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+
+    if engine == ENGINE_GEMINI and not (
+        (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    ):
+        return (
+            gr.skip(),
+            gr.skip(),
+            "⚠️ Enter your **Gemini API key** on the left, then press "
+            "**Translate to Myanmar**.",
+            gr.skip()
+        )
+
+    return translate_srt(
+        srt_text, base_name, lang_code, engine, bilingual,
+        api_key, gemini_model, progress
+    )
+
+
+# ================================================================
 # 8. WEBSITE INTERFACE
 # ================================================================
 
 print("\n[6/9] Building website interface...")
 
 CSS = """
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=Noto+Sans+SC:wght@400;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=Noto+Sans+SC:wght@400;600&family=Noto+Sans+Myanmar:wght@400;600&display=swap');
 
 body, .gradio-container {
-    font-family: 'Inter', 'Noto Sans SC', sans-serif !important;
+    font-family: 'Inter', 'Noto Sans SC', 'Noto Sans Myanmar', sans-serif !important;
 }
 
 .gradio-container {
@@ -481,7 +866,7 @@ footer { display: none !important; }
     box-shadow: 0 14px 30px rgba(99,102,241,.55);
 }
 
-#download, #download-edit {
+#download, #download-edit, #download-mm {
     height: 58px;
     font-size: 18px;
     font-weight: 700;
@@ -492,13 +877,13 @@ footer { display: none !important; }
     box-shadow: 0 10px 24px rgba(16,185,129,.4);
     transition: transform .15s ease, box-shadow .15s ease;
 }
-#download:hover, #download-edit:hover {
+#download:hover, #download-edit:hover, #download-mm:hover {
     transform: translateY(-2px);
     box-shadow: 0 14px 30px rgba(16,185,129,.55);
 }
 
-#preview textarea {
-    font-family: 'Noto Sans SC', ui-monospace, monospace !important;
+#preview textarea, #mm-preview textarea {
+    font-family: 'Noto Sans SC', 'Noto Sans Myanmar', ui-monospace, monospace !important;
     font-size: 14px !important;
     line-height: 1.6 !important;
 }
@@ -514,6 +899,7 @@ theme = gr.themes.Soft(
 with gr.Blocks(title="Chinese Subtitle Studio", theme=theme, css=CSS) as app:
 
     base_name_state = gr.State("")
+    lang_state = gr.State("zh")
 
     gr.HTML("""
     <div id="hero">
@@ -584,6 +970,31 @@ with gr.Blocks(title="Chinese Subtitle Studio", theme=theme, css=CSS) as app:
                     label="Recognition beam size"
                 )
 
+            with gr.Group(elem_classes="card"):
+                gr.HTML('<div class="card-title">④ Myanmar Translation 🇲🇲</div>')
+                auto_translate = gr.Checkbox(
+                    value=True,
+                    label="Auto-translate to Myanmar after generating"
+                )
+                engine = gr.Dropdown(
+                    choices=[ENGINE_GEMINI, ENGINE_GOOGLE, ENGINE_NLLB],
+                    value=ENGINE_GEMINI,
+                    label="Translation engine"
+                )
+                gemini_key = gr.Textbox(
+                    label="Gemini API key (only for Gemini engine)",
+                    type="password",
+                    placeholder="Paste your key from aistudio.google.com"
+                )
+                gemini_model = gr.Textbox(
+                    label="Gemini model name",
+                    value="gemini-2.5-flash"
+                )
+                bilingual = gr.Checkbox(
+                    value=False,
+                    label="Bilingual SRT (Myanmar + original text)"
+                )
+
             generate_button = gr.Button(
                 "🚀  START GENERATING",
                 variant="primary",
@@ -635,13 +1046,56 @@ with gr.Blocks(title="Chinese Subtitle Studio", theme=theme, css=CSS) as app:
                     elem_id="download-edit"
                 )
 
+            with gr.Group(elem_classes="card"):
+                gr.HTML('<div class="card-title">🇲🇲 Myanmar Subtitle (မြန်မာ စာတန်းထိုး)</div>')
+
+                mm_status = gr.Markdown(
+                    "Myanmar translation will appear here. "
+                    "You can also press the button below to translate the "
+                    "text above (including your edits)."
+                )
+
+                translate_button = gr.Button(
+                    "🌐  Translate to Myanmar",
+                    variant="secondary"
+                )
+
+                mm_download_btn = gr.DownloadButton(
+                    "⬇️  DOWNLOAD MYANMAR SRT",
+                    visible=False,
+                    elem_id="download-mm"
+                )
+
+                mm_file = gr.File(
+                    label="🇲🇲 Myanmar SRT file (click the file name to download)",
+                    interactive=False
+                )
+
+                mm_preview = gr.Textbox(
+                    label="Myanmar SRT content",
+                    lines=20,
+                    max_lines=20,
+                    interactive=True,
+                    show_copy_button=True,
+                    elem_id="mm-preview",
+                    placeholder="မြန်မာ စာတန်းထိုး ဒီမှာ ပေါ်လာပါမယ်..."
+                )
+
     generate_button.click(
         fn=generate_subtitle,
         inputs=[
             upload, language, script,
             max_chars, max_duration, pause, beam_size
         ],
-        outputs=[download_btn, preview, status, base_name_state],
+        outputs=[download_btn, preview, status, base_name_state, lang_state],
+        concurrency_limit=1
+    ).success(
+        fn=maybe_translate,
+        inputs=[
+            auto_translate, preview, base_name_state,
+            lang_state, engine, bilingual, gemini_key, gemini_model
+        ],
+        outputs=[mm_download_btn, mm_preview, mm_status, mm_file],
         concurrency_limit=1
     )
 
@@ -649,6 +1103,16 @@ with gr.Blocks(title="Chinese Subtitle Studio", theme=theme, css=CSS) as app:
         fn=save_edited,
         inputs=[preview, base_name_state],
         outputs=[download_edit_btn]
+    )
+
+    translate_button.click(
+        fn=translate_srt,
+        inputs=[
+            preview, base_name_state,
+            lang_state, engine, bilingual, gemini_key, gemini_model
+        ],
+        outputs=[mm_download_btn, mm_preview, mm_status, mm_file],
+        concurrency_limit=1
     )
 
     gr.Markdown(
