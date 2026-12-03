@@ -1,5 +1,5 @@
 # ================================================================
-# CHINESE SUBTITLE STUDIO V7 - MYANMAR SRT DOWNLOAD FIX
+# CHINESE SUBTITLE STUDIO V8 - GEMINI AUTO MODEL FALLBACK
 # GOOGLE COLAB + TESLA T4 GPU + CUDA 12
 # WHISPER LARGE-V3 + CLOUDFLARE QUICK TUNNEL
 # ONE CELL - ONE RUN
@@ -16,7 +16,7 @@ import urllib.request
 import traceback
 
 print("=" * 65)
-print("CHINESE SUBTITLE STUDIO V7")
+print("CHINESE SUBTITLE STUDIO V8")
 print("=" * 65)
 
 # ================================================================
@@ -551,16 +551,103 @@ GEMINI_LANG_NAMES = {
     "th": "Thai", "ja": "Japanese", "ko": "Korean"
 }
 
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
-def _gemini_call(prompt, api_key, model_name):
-    """One Gemini REST call. Returns the response text."""
-    import json
+GEMINI_DEFAULT_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-flash-latest"
+]
+
+GEMINI_SKIP_WORDS = [
+    "tts", "image", "live", "audio", "embedding", "vision", "robotics",
+    "computer-use", "native", "learnlm", "aqa", "imagen", "veo"
+]
+
+# remembers which model worked last, and which one produced the result
+gemini_state = {"working": None, "used": None}
+
+
+def _model_rank(name):
+    """Sort order: flash first, then flash-lite, then others;
+    stable models before preview/experimental; newer versions first."""
+    low = name.lower()
+    match = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+    version = float(match.group(1)) if match else 0.0
+
+    if "flash-lite" in low or "lite" in low:
+        tier = 1
+    elif "flash" in low:
+        tier = 2
+    else:
+        tier = 0
+
+    is_preview = 1 if ("preview" in low or "exp" in low) else 0
+
+    return (-tier, is_preview, -version, low)
+
+
+def list_gemini_models(api_key):
+    """Ask Google which models this API key can actually use."""
     import requests
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + model_name + ":generateContent"
-    )
+    try:
+        response = requests.get(
+            GEMINI_BASE + "/models",
+            headers={"x-goog-api-key": api_key},
+            params={"pageSize": 200},
+            timeout=30
+        )
+    except requests.RequestException:
+        return []
+
+    if response.status_code != 200:
+        low = response.text.lower()
+        if "api_key_invalid" in low or "api key not valid" in low:
+            raise RuntimeError("Gemini API key is invalid. Please check the key.")
+        return []
+
+    names = []
+
+    for item in response.json().get("models", []):
+        if "generateContent" not in item.get("supportedGenerationMethods", []):
+            continue
+
+        name = item.get("name", "").replace("models/", "")
+        low = name.lower()
+
+        if not low.startswith("gemini"):
+            continue
+
+        if any(word in low for word in GEMINI_SKIP_WORDS):
+            continue
+
+        names.append(name)
+
+    return sorted(set(names), key=_model_rank)
+
+
+def resolve_gemini_models(api_key, spec):
+    """'auto' -> discover models; otherwise use the names typed by the user
+    (comma separated = fallback order)."""
+    spec = (spec or "auto").strip()
+
+    if spec.lower() == "auto":
+        models = list_gemini_models(api_key) or list(GEMINI_DEFAULT_MODELS)
+    else:
+        models = [
+            m.strip().replace("models/", "")
+            for m in re.split(r"[,\n]+", spec) if m.strip()
+        ]
+
+    return models[:8]
+
+
+def _gemini_call(prompt, api_key, models):
+    """Try the models one by one until one answers. Returns response text."""
+    import json
+    import requests
 
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -570,43 +657,76 @@ def _gemini_call(prompt, api_key, model_name):
         }
     }
 
-    last_error = ""
+    order = list(models)
 
-    for attempt in range(5):
-        response = requests.post(
-            url,
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json"
-            },
-            data=json.dumps(body),
-            timeout=120
-        )
+    # try the model that worked last time first
+    last_good = gemini_state["working"]
+    if last_good in order:
+        order.remove(last_good)
+        order.insert(0, last_good)
 
-        if response.status_code == 200:
-            data = response.json()
-            parts = data["candidates"][0]["content"]["parts"]
-            return "".join(part.get("text", "") for part in parts)
+    errors = []
 
-        last_error = f"HTTP {response.status_code}: {response.text[:300]}"
+    for model_name in order:
 
-        if response.status_code in (400, 401, 403):
-            raise RuntimeError(
-                "Gemini rejected the request (check API key): " + last_error
-            )
+        url = f"{GEMINI_BASE}/models/{model_name}:generateContent"
 
-        if response.status_code == 404:
-            raise RuntimeError(
-                "Gemini model not found. Check the model name: " + last_error
-            )
+        for attempt in range(2):
 
-        # 429 / 5xx: wait and retry
-        time.sleep(5 * (attempt + 1))
+            try:
+                response = requests.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json"
+                    },
+                    data=json.dumps(body),
+                    timeout=120
+                )
+            except requests.RequestException as net_error:
+                errors.append(f"{model_name}: network error {net_error}")
+                time.sleep(2)
+                continue
 
-    raise RuntimeError("Gemini failed after retries. " + last_error)
+            code = response.status_code
+
+            if code == 200:
+                try:
+                    parts = response.json()["candidates"][0]["content"]["parts"]
+                    text = "".join(part.get("text", "") for part in parts)
+                except Exception:
+                    text = ""
+
+                if text.strip():
+                    gemini_state["working"] = model_name
+                    gemini_state["used"] = model_name
+                    return text
+
+                errors.append(f"{model_name}: empty or blocked response")
+                break  # next model
+
+            low = response.text.lower()
+
+            if "api_key_invalid" in low or "api key not valid" in low:
+                raise RuntimeError(
+                    "Gemini API key is invalid. Please check the key."
+                )
+
+            errors.append(f"{model_name}: HTTP {code}")
+
+            # busy / rate limited: one short retry, then move to next model
+            if code in (429, 500, 503) and attempt == 0:
+                time.sleep(4)
+                continue
+
+            break  # 404 / 403 / other: next model
+
+    raise RuntimeError(
+        "All Gemini models failed. " + " | ".join(errors[-8:])
+    )
 
 
-def _gemini_chunk(texts, src_name, api_key, model_name):
+def _gemini_chunk(texts, src_name, api_key, models):
     """Translate a chunk. Splits recursively if the output is malformed."""
     import json
 
@@ -623,8 +743,7 @@ def _gemini_chunk(texts, src_name, api_key, model_name):
     )
 
     try:
-        raw = _gemini_call(prompt, api_key, model_name)
-        raw = raw.strip()
+        raw = _gemini_call(prompt, api_key, models).strip()
         raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
         result = json.loads(raw)
 
@@ -635,7 +754,7 @@ def _gemini_chunk(texts, src_name, api_key, model_name):
         ):
             return result
     except RuntimeError:
-        raise  # key / model / quota problems: stop and show the message
+        raise  # key / all-models-failed: stop and show the message
     except Exception:
         pass
 
@@ -645,20 +764,25 @@ def _gemini_chunk(texts, src_name, api_key, model_name):
 
     mid = len(texts) // 2
     return (
-        _gemini_chunk(texts[:mid], src_name, api_key, model_name)
-        + _gemini_chunk(texts[mid:], src_name, api_key, model_name)
+        _gemini_chunk(texts[:mid], src_name, api_key, models)
+        + _gemini_chunk(texts[mid:], src_name, api_key, models)
     )
 
 
-def translate_gemini(texts, lang_code, api_key, model_name, progress):
+def translate_gemini(texts, lang_code, api_key, model_spec, progress):
     src_name = GEMINI_LANG_NAMES.get(lang_code, "the source language")
-    chunk_size = 40
 
+    progress(0.03, desc="Finding available Gemini models...")
+    models = resolve_gemini_models(api_key, model_spec)
+    print("Gemini models to try:", models)
+
+    gemini_state["used"] = None
+    chunk_size = 40
     results = []
 
     for start in range(0, len(texts), chunk_size):
         chunk = texts[start:start + chunk_size]
-        results.extend(_gemini_chunk(chunk, src_name, api_key, model_name))
+        results.extend(_gemini_chunk(chunk, src_name, api_key, models))
 
         done = min(start + chunk_size, len(texts))
         progress(
@@ -692,7 +816,7 @@ def translate_srt(
     engine,
     bilingual,
     api_key="",
-    gemini_model="gemini-2.5-flash",
+    gemini_model="auto",
     progress=gr.Progress()
 ):
     if not srt_text or not srt_text.strip():
@@ -714,7 +838,7 @@ def translate_srt(
                 raise gr.Error("Please enter your Gemini API key.")
             translated = translate_gemini(
                 texts, lang_code, key,
-                (gemini_model or "gemini-2.5-flash").strip(), progress
+                (gemini_model or "auto").strip(), progress
             )
         elif engine == ENGINE_NLLB:
             translated = translate_nllb(texts, lang_code, progress)
@@ -731,10 +855,14 @@ def translate_srt(
 
     progress(1.0, desc="Translation completed!")
 
+    engine_label = engine
+    if engine == ENGINE_GEMINI and gemini_state["used"]:
+        engine_label = engine + " · `" + gemini_state["used"] + "`"
+
     status_md = (
         "### ✅ Myanmar translation completed!\n"
         f"- **Lines translated:** {len(cues)}\n"
-        f"- **Engine:** {engine}\n"
+        f"- **Engine:** {engine_label}\n"
         f"- **Bilingual:** {'Yes' if bilingual else 'No'}\n"
         f"- **File:** `{os.path.basename(path)}`"
     )
@@ -760,7 +888,7 @@ def maybe_translate(
     engine,
     bilingual,
     api_key="",
-    gemini_model="gemini-2.5-flash",
+    gemini_model="auto",
     progress=gr.Progress()
 ):
     """Runs right after generation when 'auto translate' is ticked."""
@@ -987,8 +1115,9 @@ with gr.Blocks(title="Chinese Subtitle Studio", theme=theme, css=CSS) as app:
                     placeholder="Paste your key from aistudio.google.com"
                 )
                 gemini_model = gr.Textbox(
-                    label="Gemini model name",
-                    value="gemini-2.5-flash"
+                    label="Gemini model (auto = tries available models one by one)",
+                    value="auto",
+                    info="Or type model names separated by commas, e.g. gemini-2.5-flash, gemini-2.5-flash-lite"
                 )
                 bilingual = gr.Checkbox(
                     value=False,
