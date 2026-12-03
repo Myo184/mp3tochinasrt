@@ -1,5 +1,5 @@
 # ================================================================
-# CHINESE SUBTITLE STUDIO V8 - GEMINI AUTO MODEL FALLBACK
+# CHINESE SUBTITLE STUDIO V10 - FAST BATCH GOOGLE TRANSLATE
 # GOOGLE COLAB + TESLA T4 GPU + CUDA 12
 # WHISPER LARGE-V3 + CLOUDFLARE QUICK TUNNEL
 # ONE CELL - ONE RUN
@@ -16,7 +16,7 @@ import urllib.request
 import traceback
 
 print("=" * 65)
-print("CHINESE SUBTITLE STUDIO V8")
+print("CHINESE SUBTITLE STUDIO V10")
 print("=" * 65)
 
 # ================================================================
@@ -468,28 +468,110 @@ def build_srt(cues, translated, bilingual):
     return "\n".join(blocks)
 
 
+def _google_batch(lines, session):
+    """Translate several subtitle lines in ONE request (joined by newline).
+    Returns a list with the same length, or None if the answer is malformed."""
+    url = "https://translate.googleapis.com/translate_a/single"
+
+    params = {
+        "client": "gtx",
+        "sl": "auto",
+        "tl": "my",
+        "dt": "t",
+        "q": "\n".join(lines)
+    }
+
+    for attempt in range(3):
+        try:
+            response = session.get(url, params=params, timeout=20)
+
+            if response.status_code == 200:
+                data = response.json()
+                joined = "".join(
+                    seg[0] for seg in data[0] if seg and seg[0]
+                ).strip("\n")
+                out = [x.strip() for x in joined.split("\n")]
+
+                if len(out) == len(lines):
+                    return out
+
+                return None  # line count changed: caller falls back
+
+            time.sleep(1.5 * (attempt + 1))
+
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+
+    return None
+
+
+def _google_single(text):
+    """Slow fallback: one line per request."""
+    translator = GoogleTranslator(source="auto", target="my")
+
+    for attempt in range(3):
+        try:
+            result = translator.translate(text)
+            if result:
+                return result
+        except Exception:
+            time.sleep(1.2 * (attempt + 1))
+
+    return text  # keep original line
+
+
 def translate_google(texts, progress):
-    def one(text):
-        translator = GoogleTranslator(source="auto", target="my")
-        for attempt in range(4):
-            try:
-                result = translator.translate(text)
-                if result:
-                    return result
-            except Exception:
-                time.sleep(1.2 * (attempt + 1))
-        return text  # fallback: keep original line
+    import requests
 
-    results = []
-    total = len(texts)
+    started = time.time()
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for i, out in enumerate(pool.map(one, texts), 1):
-            results.append(out)
+    # group lines: max 15 lines or ~500 characters per request
+    batches = []
+    current, current_chars, current_start = [], 0, 0
+
+    for i, text in enumerate(texts):
+        if current and (len(current) >= 15 or current_chars + len(text) > 500):
+            batches.append((current_start, current))
+            current, current_chars, current_start = [], 0, i
+
+        current.append(text)
+        current_chars += len(text)
+
+    if current:
+        batches.append((current_start, current))
+
+    session = requests.Session()
+    session.headers["User-Agent"] = "Mozilla/5.0"
+
+    results = [None] * len(texts)
+    fallback_batches = []
+
+    def work(batch):
+        start, lines = batch
+        out = _google_batch(lines, session)
+
+        if out is None:
+            fallback_batches.append(start)
+            out = [_google_single(line) for line in lines]
+
+        return start, out
+
+    done = 0
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for start, out in pool.map(work, batches):
+            results[start:start + len(out)] = out
+            done += len(out)
             progress(
-                0.05 + 0.85 * i / total,
-                desc=f"Translating {i}/{total}"
+                0.05 + 0.85 * done / len(texts),
+                desc=f"Translating {done}/{len(texts)}"
             )
+
+    print(
+        f"Google translate: {len(texts)} lines, {len(batches)} requests, "
+        f"{len(fallback_batches)} slow fallbacks, "
+        f"{time.time() - started:.1f}s"
+    )
 
     return results
 
@@ -641,21 +723,29 @@ def resolve_gemini_models(api_key, spec):
             for m in re.split(r"[,\n]+", spec) if m.strip()
         ]
 
-    return models[:8]
+    return models[:5]
+
+
+def _gemini_body(prompt, thinking_off):
+    config = {
+        "temperature": 0.3,
+        "responseMimeType": "application/json"
+    }
+
+    if thinking_off:
+        # translation does not need "thinking"; turning it off saves seconds
+        config["thinkingConfig"] = {"thinkingBudget": 0}
+
+    return {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": config
+    }
 
 
 def _gemini_call(prompt, api_key, models):
     """Try the models one by one until one answers. Returns response text."""
     import json
     import requests
-
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.3,
-            "responseMimeType": "application/json"
-        }
-    }
 
     order = list(models)
 
@@ -670,6 +760,7 @@ def _gemini_call(prompt, api_key, models):
     for model_name in order:
 
         url = f"{GEMINI_BASE}/models/{model_name}:generateContent"
+        thinking_off = "2.5-flash" in model_name.lower()
 
         for attempt in range(2):
 
@@ -680,8 +771,8 @@ def _gemini_call(prompt, api_key, models):
                         "x-goog-api-key": api_key,
                         "Content-Type": "application/json"
                     },
-                    data=json.dumps(body),
-                    timeout=120
+                    data=json.dumps(_gemini_body(prompt, thinking_off)),
+                    timeout=90
                 )
             except requests.RequestException as net_error:
                 errors.append(f"{model_name}: network error {net_error}")
@@ -712,11 +803,16 @@ def _gemini_call(prompt, api_key, models):
                     "Gemini API key is invalid. Please check the key."
                 )
 
+            # this model does not accept the thinking setting: retry without it
+            if code == 400 and thinking_off and "thinking" in low:
+                thinking_off = False
+                continue
+
             errors.append(f"{model_name}: HTTP {code}")
 
             # busy / rate limited: one short retry, then move to next model
             if code in (429, 500, 503) and attempt == 0:
-                time.sleep(4)
+                time.sleep(3)
                 continue
 
             break  # 404 / 403 / other: next model
@@ -772,25 +868,41 @@ def _gemini_chunk(texts, src_name, api_key, models):
 def translate_gemini(texts, lang_code, api_key, model_spec, progress):
     src_name = GEMINI_LANG_NAMES.get(lang_code, "the source language")
 
+    started = time.time()
+
     progress(0.03, desc="Finding available Gemini models...")
     models = resolve_gemini_models(api_key, model_spec)
     print("Gemini models to try:", models)
 
     gemini_state["used"] = None
-    chunk_size = 40
+
+    chunk_size = 30
+    chunks = [
+        texts[i:i + chunk_size] for i in range(0, len(texts), chunk_size)
+    ]
+
+    def work(item):
+        index, chunk = item
+        t = time.time()
+        out = _gemini_chunk(chunk, src_name, api_key, models)
+        print(
+            f"Gemini chunk {index + 1}/{len(chunks)} finished in "
+            f"{time.time() - t:.1f}s (model: {gemini_state['used']})"
+        )
+        return out
+
     results = []
 
-    for start in range(0, len(texts), chunk_size):
-        chunk = texts[start:start + chunk_size]
-        results.extend(_gemini_chunk(chunk, src_name, api_key, models))
+    # 3 chunks at the same time (results stay in order)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for i, out in enumerate(pool.map(work, enumerate(chunks)), 1):
+            results.extend(out)
+            progress(
+                0.05 + 0.85 * i / len(chunks),
+                desc=f"Gemini translating part {i}/{len(chunks)}"
+            )
 
-        done = min(start + chunk_size, len(texts))
-        progress(
-            0.05 + 0.85 * done / len(texts),
-            desc=f"Gemini translating {done}/{len(texts)}"
-        )
-
-        time.sleep(0.5)  # be gentle with free-tier rate limits
+    print(f"Gemini translation total: {time.time() - started:.1f}s")
 
     return results
 
@@ -829,6 +941,8 @@ def translate_srt(
 
     texts = [c["text"] for c in cues]
 
+    t_start = time.time()
+
     try:
         progress(0.02, desc="Starting translation...")
 
@@ -863,6 +977,7 @@ def translate_srt(
         "### ✅ Myanmar translation completed!\n"
         f"- **Lines translated:** {len(cues)}\n"
         f"- **Engine:** {engine_label}\n"
+        f"- **Time:** {time.time() - t_start:.0f} sec\n"
         f"- **Bilingual:** {'Yes' if bilingual else 'No'}\n"
         f"- **File:** `{os.path.basename(path)}`"
     )
@@ -1106,7 +1221,7 @@ with gr.Blocks(title="Chinese Subtitle Studio", theme=theme, css=CSS) as app:
                 )
                 engine = gr.Dropdown(
                     choices=[ENGINE_GEMINI, ENGINE_GOOGLE, ENGINE_NLLB],
-                    value=ENGINE_GEMINI,
+                    value=ENGINE_GOOGLE,
                     label="Translation engine"
                 )
                 gemini_key = gr.Textbox(
