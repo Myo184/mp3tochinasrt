@@ -197,8 +197,12 @@ def generate_subtitle(
     max_duration,
     pause_threshold,
     beam_size,
+    key_ok=False,
     progress=gr.Progress()
 ):
+
+    if not key_ok:
+        raise gr.Error("အရင်ဆုံး Gemini API Key ထည့်ပြီး အတည်ပြုပေးပါ။")
 
     if not file_path:
         raise gr.Error("ဖိုင်တစ်ခု အရင်တင်ပေးပါ။")
@@ -543,7 +547,7 @@ def resolve_gemini_models(api_key, spec):
             for m in re.split(r"[,\n]+", spec) if m.strip()
         ]
 
-    return models[:5]
+    return models[:8]
 
 
 def _gemini_body(prompt, thinking_off):
@@ -562,84 +566,133 @@ def _gemini_body(prompt, thinking_off):
     }
 
 
+CHUNK_CACHE = {}
+DEAD_MODELS = set()
+
+
+def _gemini_problem_summary(problems):
+    codes = set(problems.values())
+    lines = []
+
+    if "HTTP 503" in codes:
+        lines.append(
+            "- **503** - Google ရဲ့ ဆာဗာတွေ အလုပ်များနေပါတယ် (ခဏပဲ ဖြစ်တာများတယ်)"
+        )
+    if "HTTP 429" in codes:
+        lines.append(
+            "- **429** - ဒီ Key ရဲ့ အသုံးပြုခွင့် (အခမဲ့ quota) ပြည့်နေပါတယ်"
+        )
+    if "HTTP 404" in codes:
+        lines.append(
+            "- **404** - တချို့မော်ဒယ်တွေကို ဒီ Key နဲ့ မရပါဘူး (ကျော်ထားပါတယ်)"
+        )
+    if "HTTP 403" in codes:
+        lines.append("- **403** - ဒီမော်ဒယ်ကို သုံးခွင့် မရှိပါဘူး")
+    if "network" in codes:
+        lines.append("- **အင်တာနက်** - Google နဲ့ ချိတ်ဆက်လို့ မရပါဘူး")
+    if "empty" in codes:
+        lines.append("- **အဖြေမပါ** - မော်ဒယ်က အလွတ်ပြန်လာပါတယ်")
+
+    tried = ", ".join(f"`{m}`" for m in problems)
+
+    return (
+        "Gemini မော်ဒယ်အားလုံး (၃ ကြိမ် ပြန်စမ်းပြီးနောက်) မအောင်မြင်ပါ။\n\n"
+        + "\n".join(lines)
+        + "\n\n**စမ်းခဲ့တဲ့ မော်ဒယ်:** " + tried
+        + "\n\n💡 **လုပ်ကြည့်ရန်:** စက္ကန့် ၃၀ - ၆၀ ခန့် စောင့်ပြီး "
+        "**🌐 မြန်မာလို ဘာသာပြန်မယ်** ကို ပြန်နှိပ်ပါ။ အရင်ပြီးသွားတဲ့ "
+        "အပိုင်းတွေကို မှတ်ထားလို့ ထပ်မပြန်ရပါဘူး။ 429 ဖြစ်နေရင် "
+        "အချိန်အနည်းငယ် စောင့်ရပါမယ် (သို့) မော်ဒယ်ကွက်ထဲမှာ "
+        "`gemini-2.5-flash-lite` လို တခြားမော်ဒယ်ကို ရိုက်ထည့်ကြည့်ပါ။"
+    )
+
+
 def _gemini_call(prompt, api_key, models):
-    """Try the models one by one until one answers. Returns response text."""
+    """Cycle through the models; busy (503) or limited (429) models are
+    skipped and retried in later rounds with a growing wait."""
     import json
     import requests
 
-    order = list(models)
+    order = [m for m in models if m not in DEAD_MODELS] or list(models)
 
-    # try the model that worked last time first
     last_good = gemini_state["working"]
     if last_good in order:
         order.remove(last_good)
         order.insert(0, last_good)
 
-    errors = []
+    problems = {}
+    rounds = 3
 
-    for model_name in order:
+    for round_no in range(rounds):
 
-        url = f"{GEMINI_BASE}/models/{model_name}:generateContent"
-        thinking_off = "2.5-flash" in model_name.lower()
+        if round_no > 0:
+            time.sleep(8 * round_no)   # 8s, then 16s
 
-        for attempt in range(2):
+        alive = [m for m in order if m not in DEAD_MODELS]
 
-            try:
-                response = requests.post(
-                    url,
-                    headers={
-                        "x-goog-api-key": api_key,
-                        "Content-Type": "application/json"
-                    },
-                    data=json.dumps(_gemini_body(prompt, thinking_off)),
-                    timeout=90
-                )
-            except requests.RequestException as net_error:
-                errors.append(f"{model_name}: network error {net_error}")
-                time.sleep(2)
-                continue
+        if not alive:
+            break
 
-            code = response.status_code
+        for model_name in alive:
 
-            if code == 200:
+            url = f"{GEMINI_BASE}/models/{model_name}:generateContent"
+            thinking_off = "2.5-flash" in model_name.lower()
+
+            for attempt in range(2):   # 2nd pass only if thinking is rejected
+
                 try:
-                    parts = response.json()["candidates"][0]["content"]["parts"]
-                    text = "".join(part.get("text", "") for part in parts)
-                except Exception:
-                    text = ""
+                    response = requests.post(
+                        url,
+                        headers={
+                            "x-goog-api-key": api_key,
+                            "Content-Type": "application/json"
+                        },
+                        data=json.dumps(_gemini_body(prompt, thinking_off)),
+                        timeout=90
+                    )
+                except requests.RequestException:
+                    problems[model_name] = "network"
+                    break
 
-                if text.strip():
-                    gemini_state["working"] = model_name
-                    gemini_state["used"] = model_name
-                    return text
+                code = response.status_code
 
-                errors.append(f"{model_name}: empty or blocked response")
-                break  # next model
+                if code == 200:
+                    try:
+                        parts = response.json()["candidates"][0]["content"]["parts"]
+                        text = "".join(p.get("text", "") for p in parts)
+                    except Exception:
+                        text = ""
 
-            low = response.text.lower()
+                    if text.strip():
+                        gemini_state["working"] = model_name
+                        gemini_state["used"] = model_name
+                        return text
 
-            if "api_key_invalid" in low or "api key not valid" in low:
-                raise RuntimeError(
-                    "Gemini API Key မမှန်ပါ။ Key ကို ပြန်စစ်ပေးပါ။"
-                )
+                    problems[model_name] = "empty"
+                    break
 
-            # this model does not accept the thinking setting: retry without it
-            if code == 400 and thinking_off and "thinking" in low:
-                thinking_off = False
-                continue
+                low = response.text.lower()
 
-            errors.append(f"{model_name}: HTTP {code}")
+                if "api_key_invalid" in low or "api key not valid" in low:
+                    raise RuntimeError(
+                        "Gemini API Key မမှန်ပါ။ Key ကို ပြန်စစ်ပေးပါ။"
+                    )
 
-            # busy / rate limited: one short retry, then move to next model
-            if code in (429, 500, 503) and attempt == 0:
-                time.sleep(3)
-                continue
+                if code == 400 and thinking_off and "thinking" in low:
+                    thinking_off = False
+                    continue
 
-            break  # 404 / 403 / other: next model
+                problems[model_name] = f"HTTP {code}"
 
-    raise RuntimeError(
-        "Gemini မော်ဒယ်အားလုံး မအောင်မြင်ပါ။ " + " | ".join(errors[-8:])
-    )
+                if code in (404, 403):
+                    DEAD_MODELS.add(model_name)
+
+                if code == 429:
+                    time.sleep(1)
+
+                break
+
+    raise RuntimeError(_gemini_problem_summary(problems))
 
 
 STYLE_MOVIE = "🎬 ရုပ်ရှင်စကားပြော"
@@ -791,6 +844,10 @@ def _gemini_chunk(texts, src_name, api_key, models, style_text):
     """Translate a chunk. Splits recursively if the output is malformed."""
     import json
 
+    cache_key = (tuple(texts), style_text)
+    if cache_key in CHUNK_CACHE:
+        return CHUNK_CACHE[cache_key]
+
     prompt = (
         "You are a professional subtitle translator. Translate each subtitle "
         f"line from {src_name} into Myanmar (Burmese, Unicode script).\n"
@@ -813,6 +870,7 @@ def _gemini_chunk(texts, src_name, api_key, models, style_text):
             and len(result) == len(texts)
             and all(isinstance(x, str) for x in result)
         ):
+            CHUNK_CACHE[cache_key] = result
             return result
     except RuntimeError:
         raise  # key / all-models-failed: stop and show the message
@@ -861,8 +919,8 @@ def translate_gemini(
 
     results = []
 
-    # 3 chunks at the same time (results stay in order)
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    # 2 chunks at the same time (results stay in order)
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for i, out in enumerate(pool.map(work, enumerate(chunks)), 1):
             results.extend(out)
             progress(
@@ -1178,6 +1236,90 @@ footer { display: none !important; }
     border-radius: 14px !important;
 }
 
+#verify-btn {
+    border-radius: 14px !important;
+    font-weight: 700;
+    background: var(--mm-grad) !important;
+    border: none !important;
+    color: #fff !important;
+    box-shadow: 0 8px 20px rgba(139,92,246,.4);
+}
+#key-card { border: 2px solid #8b5cf6 !important; }
+#key-status p { font-size: 15px; margin: 6px 0 0; }
+
+/* ================= MOBILE FIRST TUNING ================= */
+
+/* iOS zooms in on inputs under 16px: keep every field at 16px */
+.gradio-container input, .gradio-container textarea, .gradio-container select {
+    font-size: 16px !important;
+}
+/* comfortable tap targets everywhere */
+.gradio-container button, .gradio-container label { min-height: 46px; }
+#download, #download-edit, #download-mm, #generate, #verify-btn, #translate-btn {
+    width: 100% !important;
+}
+.badges { flex-wrap: wrap; }
+
+@media (max-width: 768px) {
+    .gradio-container { padding: 8px !important; }
+
+    /* everything stacks in one column, full width */
+    .gradio-container .row { flex-direction: column !important; gap: 10px !important; }
+    .gradio-container .row > * { min-width: 100% !important; width: 100% !important; }
+
+    #hero { padding: 26px 16px 22px; border-radius: 22px; margin-bottom: 14px; }
+    #hero::before { width: 180px; height: 180px; filter: blur(44px); }
+    #hero::after  { width: 170px; height: 170px; filter: blur(44px); }
+    #hero .logo { font-size: 34px; padding: 4px 14px; border-radius: 18px; }
+    #hero h1 { font-size: 23px; line-height: 1.7; }
+    #hero p { font-size: 14px; }
+    .badges { gap: 6px; margin-top: 12px; }
+    .badge { font-size: 12px; padding: 2px 10px; }
+
+    .card { padding: 14px !important; border-radius: 18px !important; }
+    .card-title { font-size: 16.5px; gap: 8px; }
+    .step-no { min-width: 30px; height: 30px; border-radius: 10px; font-size: 14px; }
+    .card-sub { margin-left: 0; font-size: 13px; }
+
+    /* style picker: two compact cards per row */
+    #style-radio .wrap { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    #style-radio label { padding: 10px 8px !important; justify-content: center; text-align: center; }
+    #style-radio label span { font-size: 14px; }
+
+    /* shorter text boxes so the page does not become endless */
+    #preview textarea, #mm-preview textarea {
+        height: 260px !important;
+        max-height: 260px !important;
+        font-size: 15px !important;
+    }
+
+    /* main action button stays within thumb reach */
+    #generate {
+        position: sticky;
+        bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+        z-index: 50;
+        height: 60px;
+        font-size: 18px;
+    }
+
+    #footer-note { font-size: 12px; padding-bottom: 70px; }
+}
+
+@media (max-width: 360px) {
+    #style-radio .wrap { grid-template-columns: 1fr; }
+    #hero h1 { font-size: 21px; }
+}
+
+/* no hover jumps on touch screens */
+@media (hover: none) {
+    #generate:hover, #download:hover, #download-edit:hover, #download-mm:hover,
+    #style-radio label:hover, .card:hover { transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #hero::before, #hero::after { animation: none; }
+}
+
 #footer-note { text-align: center; opacity: .6; font-size: 13.5px; margin-top: 14px; }
 """
 
@@ -1220,6 +1362,53 @@ def show_style_hint(style_name):
     return STYLE_HINTS.get(style_name, "")
 
 
+
+def verify_key(key):
+    """Check the Gemini key. Unlock the app only if the key is valid."""
+    key = (key or "").strip()
+
+    locked = (
+        gr.update(visible=False),
+        False
+    )
+
+    if not key:
+        return (
+            *locked,
+            "🔒 Gemini API Key ကို အရင်ထည့်ပေးပါ။ မထည့်ရင် ဆက်မသုံးနိုင်ပါဘူး။"
+        )
+
+    try:
+        models = list_gemini_models(key)
+    except RuntimeError as error:
+        return (*locked, "❌ " + str(error))
+    except Exception as error:
+        return (*locked, "❌ Key ကို စစ်လို့မရပါ: " + str(error))
+
+    if not models:
+        return (
+            *locked,
+            "❌ Key ကို အတည်မပြုနိုင်ပါ။ Key မှန်မမှန် (သို့) အင်တာနက်ကို "
+            "စစ်ပြီး ထပ်ကြိုးစားပါ။"
+        )
+
+    return (
+        gr.update(visible=True),
+        True,
+        f"✅ Key မှန်ပါတယ်။ သုံးလို့ရတဲ့ မော်ဒယ် {len(models)} ခု တွေ့ပါတယ်။ "
+        "အောက်မှာ ဆက်လုပ်နိုင်ပါပြီ။"
+    )
+
+
+def relock_on_change(key):
+    """Editing the key locks the app again until it is verified."""
+    return (
+        gr.update(visible=False),
+        False,
+        "🔒 Key ပြောင်းလိုက်လို့ ပြန်အတည်ပြုပေးပါ။"
+    )
+
+
 def step_title(number, text):
     return (
         '<div class="card-title">'
@@ -1254,195 +1443,238 @@ with gr.Blocks(
     </div>
     """)
 
-    with gr.Row(equal_height=False):
-
-        # -------------------- LEFT : INPUT --------------------
-        with gr.Column(scale=5):
-
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("၁", "အသံ / ဗီဒီယို ဖိုင်တင်ပါ"))
-                upload = gr.File(
-                    label="MP3 · WAV · M4A · MP4 · WEBM",
-                    file_types=[
-                        ".mp3", ".wav", ".m4a", ".mp4",
-                        ".mpeg", ".mpga", ".webm"
-                    ],
-                    type="filepath"
-                )
-
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("၂", "ဘာသာစကား"))
-                with gr.Row():
-                    language = gr.Dropdown(
-                        choices=[
-                            ("🇨🇳 တရုတ် (မန်ဒရင်း)", "Chinese (Mandarin)"),
-                            ("🔍 အလိုအလျောက် ရှာမယ်", "Auto Detect"),
-                            ("🇬🇧 အင်္ဂလိပ်", "English"),
-                            ("🇹🇭 ထိုင်း", "Thai"),
-                            ("🇯🇵 ဂျပန်", "Japanese"),
-                            ("🇰🇷 ကိုရီးယား", "Korean")
-                        ],
-                        value="Chinese (Mandarin)",
-                        label="ပြောထားတဲ့ ဘာသာစကား"
-                    )
-                    script = gr.Dropdown(
-                        choices=[
-                            ("简体 (ရိုးရှင်းသော တရုတ်စာ)", "Simplified Chinese"),
-                            ("繁體 (ရိုးရာ တရုတ်စာ)", "Traditional Chinese")
-                        ],
-                        value="Simplified Chinese",
-                        label="စာတန်း စာလုံးပုံစံ"
-                    )
-
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("၃", "စာတန်းထိုး ဆက်တင် (TikTok ပုံစံ)"))
-                max_chars = gr.Slider(
-                    10, 50, value=25, step=1,
-                    label="စာတန်းတစ်ကြောင်းမှာ အများဆုံး စာလုံးရေ"
-                )
-                max_duration = gr.Slider(
-                    1, 5, value=2.5, step=0.1,
-                    label="စာတန်းတစ်ကြောင်း အများဆုံး ကြာချိန် (စက္ကန့်)"
-                )
-                pause = gr.Slider(
-                    0.2, 1.5, value=0.35, step=0.05,
-                    label="ရပ်နားချိန်ကို ခွဲခြားမယ့် တန်ဖိုး (စက္ကန့်)"
-                )
-                beam_size = gr.Slider(
-                    1, 10, value=5, step=1,
-                    label="အသံသိရှိမှု အတိအကျအဆင့် (Beam size)"
-                )
-
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("၄", "စကားပြောစတိုင် ရွေးပါ 🎭"))
-                gr.HTML(
-                    '<div class="card-sub">'
-                    'မြန်မာဘာသာပြန်တဲ့အခါ ဘယ်လိုပြောပုံ ပြောနည်းနဲ့ ရေးစေချင်လဲ ရွေးပါ'
-                    '</div>'
-                )
-                style = gr.Radio(
-                    choices=STYLE_LIST,
-                    value=STYLE_MOVIE,
-                    label="စကားပြောစတိုင်",
-                    elem_id="style-radio"
-                )
-                style_hint = gr.Markdown(
-                    STYLE_HINTS[STYLE_MOVIE],
-                    elem_id="style-hint"
-                )
-
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("၅", "မြန်မာဘာသာပြန် ဆက်တင် 🇲🇲"))
-                auto_translate = gr.Checkbox(
-                    value=True,
-                    label="စာတန်းထုတ်ပြီးတာနဲ့ မြန်မာလို အလိုအလျောက် ဘာသာပြန်မယ်"
-                )
-                gemini_key = gr.Textbox(
-                    label="Gemini API Key",
-                    type="password",
-                    placeholder="aistudio.google.com က ရတဲ့ key ကို ဒီမှာ ထည့်ပါ"
-                )
-                gemini_model = gr.Textbox(
-                    label="Gemini မော်ဒယ် (auto = ရနိုင်တဲ့ မော်ဒယ်တွေကို တစ်ခုချင်း စမ်းမယ်)",
-                    value="auto",
-                    info="သို့မဟုတ် မော်ဒယ်နာမည်တွေကို ကော်မာခြား ရိုက်ထည့်နိုင်ပါတယ်။ ဥပမာ - gemini-2.5-flash, gemini-2.5-flash-lite"
-                )
-                glossary = gr.Textbox(
-                    label="နာမည် / ဝေါဟာရ (မထည့်လည်းရ၊ တစ်ကြောင်းကို တစ်ခု)",
-                    lines=3,
-                    placeholder="陈 = ချန်း\n尚 = ရှန်း"
-                )
-                bilingual = gr.Checkbox(
-                    value=False,
-                    label="နှစ်ဘာသာ SRT (မြန်မာ + မူရင်းစာသား)"
-                )
-
-            generate_button = gr.Button(
-                "🚀  စတင်ထုတ်လုပ်မယ်",
-                variant="primary",
-                elem_id="generate"
+    with gr.Group(elem_classes="card", elem_id="key-card"):
+        gr.HTML(step_title("၁", "Gemini API Key ထည့်ပါ 🔑"))
+        gr.HTML(
+            '<div class="card-sub">'
+            'Key မထည့်ရသေးရင် အောက်က အလုပ်တွေ မလုပ်နိုင်သေးပါဘူး။ '
+            'Key ကို <b>aistudio.google.com</b> မှာ အခမဲ့ ယူနိုင်ပါတယ်။'
+            '</div>'
+        )
+        with gr.Row():
+            gemini_key = gr.Textbox(
+                label="Gemini API Key",
+                type="password",
+                placeholder="Key ကို ဒီမှာ ထည့်ပါ",
+                scale=5
             )
+            verify_button = gr.Button(
+                "🔓  အတည်ပြုပြီး စတင်မယ်",
+                variant="primary",
+                elem_id="verify-btn",
+                scale=2
+            )
+        key_status = gr.Markdown(
+            "🔒 Gemini API Key ထည့်ပြီး **အတည်ပြုပြီး စတင်မယ်** ကို နှိပ်ပါ။",
+            elem_id="key-status"
+        )
 
-        # -------------------- RIGHT : RESULT --------------------
-        with gr.Column(scale=6):
+    key_ok = gr.State(False)
 
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("📊", "ရလဒ်"))
+    main_area = gr.Column(visible=False)
+    with main_area:
+        with gr.Row(equal_height=False):
 
-                status = gr.Markdown(
-                    "ဖိုင်တင်ပြီး **စတင်ထုတ်လုပ်မယ်** ကို နှိပ်ပါ။"
+            # -------------------- LEFT : INPUT --------------------
+            with gr.Column(scale=5):
+
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("၂", "အသံ / ဗီဒီယို ဖိုင်တင်ပါ"))
+                    upload = gr.File(
+                        label="MP3 · WAV · M4A · MP4 · WEBM",
+                        file_types=[
+                            ".mp3", ".wav", ".m4a", ".mp4",
+                            ".mpeg", ".mpga", ".webm"
+                        ],
+                        type="filepath"
+                    )
+
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("၃", "ဘာသာစကား"))
+                    with gr.Row():
+                        language = gr.Dropdown(
+                            choices=[
+                                ("🇨🇳 တရုတ် (မန်ဒရင်း)", "Chinese (Mandarin)"),
+                                ("🔍 အလိုအလျောက် ရှာမယ်", "Auto Detect"),
+                                ("🇬🇧 အင်္ဂလိပ်", "English"),
+                                ("🇹🇭 ထိုင်း", "Thai"),
+                                ("🇯🇵 ဂျပန်", "Japanese"),
+                                ("🇰🇷 ကိုရီးယား", "Korean")
+                            ],
+                            value="Chinese (Mandarin)",
+                            label="ပြောထားတဲ့ ဘာသာစကား"
+                        )
+                        script = gr.Dropdown(
+                            choices=[
+                                ("简体 (ရိုးရှင်းသော တရုတ်စာ)", "Simplified Chinese"),
+                                ("繁體 (ရိုးရာ တရုတ်စာ)", "Traditional Chinese")
+                            ],
+                            value="Simplified Chinese",
+                            label="စာတန်း စာလုံးပုံစံ"
+                        )
+
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("၄", "စာတန်းထိုး ဆက်တင် (TikTok ပုံစံ)"))
+                    max_chars = gr.Slider(
+                        10, 50, value=25, step=1,
+                        label="စာတန်းတစ်ကြောင်းမှာ အများဆုံး စာလုံးရေ"
+                    )
+                    max_duration = gr.Slider(
+                        1, 5, value=2.5, step=0.1,
+                        label="စာတန်းတစ်ကြောင်း အများဆုံး ကြာချိန် (စက္ကန့်)"
+                    )
+                    pause = gr.Slider(
+                        0.2, 1.5, value=0.35, step=0.05,
+                        label="ရပ်နားချိန်ကို ခွဲခြားမယ့် တန်ဖိုး (စက္ကန့်)"
+                    )
+                    beam_size = gr.Slider(
+                        1, 10, value=5, step=1,
+                        label="အသံသိရှိမှု အတိအကျအဆင့် (Beam size)"
+                    )
+
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("၅", "စကားပြောစတိုင် ရွေးပါ 🎭"))
+                    gr.HTML(
+                        '<div class="card-sub">'
+                        'မြန်မာဘာသာပြန်တဲ့အခါ ဘယ်လိုပြောပုံ ပြောနည်းနဲ့ ရေးစေချင်လဲ ရွေးပါ'
+                        '</div>'
+                    )
+                    style = gr.Radio(
+                        choices=STYLE_LIST,
+                        value=STYLE_MOVIE,
+                        label="စကားပြောစတိုင်",
+                        elem_id="style-radio"
+                    )
+                    style_hint = gr.Markdown(
+                        STYLE_HINTS[STYLE_MOVIE],
+                        elem_id="style-hint"
+                    )
+
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("၆", "မြန်မာဘာသာပြန် ဆက်တင် 🇲🇲"))
+                    auto_translate = gr.Checkbox(
+                        value=True,
+                        label="စာတန်းထုတ်ပြီးတာနဲ့ မြန်မာလို အလိုအလျောက် ဘာသာပြန်မယ်"
+                    )
+                    gemini_model = gr.Textbox(
+                        label="Gemini မော်ဒယ် (auto = ရနိုင်တဲ့ မော်ဒယ်တွေကို တစ်ခုချင်း စမ်းမယ်)",
+                        value="auto",
+                        info="သို့မဟုတ် မော်ဒယ်နာမည်တွေကို ကော်မာခြား ရိုက်ထည့်နိုင်ပါတယ်။ ဥပမာ - gemini-2.5-flash, gemini-2.5-flash-lite"
+                    )
+                    glossary = gr.Textbox(
+                        label="နာမည် / ဝေါဟာရ (မထည့်လည်းရ၊ တစ်ကြောင်းကို တစ်ခု)",
+                        lines=3,
+                        placeholder="陈 = ချန်း\n尚 = ရှန်း"
+                    )
+                    bilingual = gr.Checkbox(
+                        value=False,
+                        label="နှစ်ဘာသာ SRT (မြန်မာ + မူရင်းစာသား)"
+                    )
+
+                generate_button = gr.Button(
+                    "🚀  စတင်ထုတ်လုပ်မယ်",
+                    variant="primary",
+                    elem_id="generate"
                 )
 
-                download_btn = gr.DownloadButton(
-                    "⬇️  SRT ဖိုင် ဒေါင်းလုဒ်လုပ်မယ်",
-                    visible=False,
-                    elem_id="download"
-                )
+            # -------------------- RIGHT : RESULT --------------------
+            with gr.Column(scale=6):
 
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("📝", "စာတန်းစာသား (ပြင်လို့ရတယ်)"))
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("📊", "ရလဒ်"))
 
-                preview = gr.Textbox(
-                    label="SRT အကြောင်းအရာ",
-                    lines=20,
-                    max_lines=20,
-                    interactive=True,
-                    show_copy_button=True,
-                    elem_id="preview",
-                    placeholder="စာတန်းတွေ ဒီမှာ ပေါ်လာပါမယ်..."
-                )
+                    status = gr.Markdown(
+                        "ဖိုင်တင်ပြီး **စတင်ထုတ်လုပ်မယ်** ကို နှိပ်ပါ။"
+                    )
 
-                gr.Markdown(
-                    "💡 အပေါ်က စာသားကို ကြိုက်သလို ပြင်ပြီး အောက်က ခလုတ်ကို "
-                    "နှိပ်ရင် ပြင်ပြီးသား ဖိုင်ကို ဒေါင်းလုဒ်လုပ်လို့ရပါတယ်။"
-                )
+                    download_btn = gr.DownloadButton(
+                        "⬇️  SRT ဖိုင် ဒေါင်းလုဒ်လုပ်မယ်",
+                        visible=False,
+                        elem_id="download"
+                    )
 
-                save_button = gr.Button(
-                    "💾  ပြင်ထားတာကို သိမ်းမယ်",
-                    variant="secondary"
-                )
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("📝", "စာတန်းစာသား (ပြင်လို့ရတယ်)"))
 
-                download_edit_btn = gr.DownloadButton(
-                    "⬇️  ပြင်ပြီးသား SRT ဒေါင်းလုဒ်လုပ်မယ်",
-                    visible=False,
-                    elem_id="download-edit"
-                )
+                    preview = gr.Textbox(
+                        label="SRT အကြောင်းအရာ",
+                        lines=20,
+                        max_lines=20,
+                        interactive=True,
+                        show_copy_button=True,
+                        elem_id="preview",
+                        placeholder="စာတန်းတွေ ဒီမှာ ပေါ်လာပါမယ်..."
+                    )
 
-            with gr.Group(elem_classes="card"):
-                gr.HTML(step_title("🇲🇲", "မြန်မာ စာတန်းထိုး"))
+                    gr.Markdown(
+                        "💡 အပေါ်က စာသားကို ကြိုက်သလို ပြင်ပြီး အောက်က ခလုတ်ကို "
+                        "နှိပ်ရင် ပြင်ပြီးသား ဖိုင်ကို ဒေါင်းလုဒ်လုပ်လို့ရပါတယ်။"
+                    )
 
-                mm_status = gr.Markdown(
-                    "မြန်မာဘာသာပြန်ထားတာ ဒီမှာ ပေါ်လာပါမယ်။ "
-                    "အပေါ်က စာသား (ပြင်ထားတာတွေ အပါအဝင်) ကို "
-                    "အောက်ကခလုတ်နဲ့ ဘာသာပြန်လို့လည်း ရပါတယ်။"
-                )
+                    save_button = gr.Button(
+                        "💾  ပြင်ထားတာကို သိမ်းမယ်",
+                        variant="secondary"
+                    )
 
-                translate_button = gr.Button(
-                    "🌐  မြန်မာလို ဘာသာပြန်မယ်",
-                    variant="secondary",
-                    elem_id="translate-btn"
-                )
+                    download_edit_btn = gr.DownloadButton(
+                        "⬇️  ပြင်ပြီးသား SRT ဒေါင်းလုဒ်လုပ်မယ်",
+                        visible=False,
+                        elem_id="download-edit"
+                    )
 
-                mm_download_btn = gr.DownloadButton(
-                    "⬇️  မြန်မာ SRT ဒေါင်းလုဒ်လုပ်မယ်",
-                    visible=False,
-                    elem_id="download-mm"
-                )
+                with gr.Group(elem_classes="card"):
+                    gr.HTML(step_title("🇲🇲", "မြန်မာ စာတန်းထိုး"))
 
-                mm_file = gr.File(
-                    label="🇲🇲 မြန်မာ SRT ဖိုင် (ဖိုင်နာမည်ကို နှိပ်ပြီး ဒေါင်းလုဒ်လုပ်ပါ)",
-                    interactive=False
-                )
+                    mm_status = gr.Markdown(
+                        "မြန်မာဘာသာပြန်ထားတာ ဒီမှာ ပေါ်လာပါမယ်။ "
+                        "အပေါ်က စာသား (ပြင်ထားတာတွေ အပါအဝင်) ကို "
+                        "အောက်ကခလုတ်နဲ့ ဘာသာပြန်လို့လည်း ရပါတယ်။"
+                    )
 
-                mm_preview = gr.Textbox(
-                    label="မြန်မာ SRT အကြောင်းအရာ",
-                    lines=20,
-                    max_lines=20,
-                    interactive=True,
-                    show_copy_button=True,
-                    elem_id="mm-preview",
-                    placeholder="မြန်မာ စာတန်းထိုး ဒီမှာ ပေါ်လာပါမယ်..."
-                )
+                    translate_button = gr.Button(
+                        "🌐  မြန်မာလို ဘာသာပြန်မယ်",
+                        variant="secondary",
+                        elem_id="translate-btn"
+                    )
+
+                    mm_download_btn = gr.DownloadButton(
+                        "⬇️  မြန်မာ SRT ဒေါင်းလုဒ်လုပ်မယ်",
+                        visible=False,
+                        elem_id="download-mm"
+                    )
+
+                    mm_file = gr.File(
+                        label="🇲🇲 မြန်မာ SRT ဖိုင် (ဖိုင်နာမည်ကို နှိပ်ပြီး ဒေါင်းလုဒ်လုပ်ပါ)",
+                        interactive=False
+                    )
+
+                    mm_preview = gr.Textbox(
+                        label="မြန်မာ SRT အကြောင်းအရာ",
+                        lines=20,
+                        max_lines=20,
+                        interactive=True,
+                        show_copy_button=True,
+                        elem_id="mm-preview",
+                        placeholder="မြန်မာ စာတန်းထိုး ဒီမှာ ပေါ်လာပါမယ်..."
+                    )
+
+    verify_button.click(
+        fn=verify_key,
+        inputs=[gemini_key],
+        outputs=[main_area, key_ok, key_status]
+    )
+
+    gemini_key.submit(
+        fn=verify_key,
+        inputs=[gemini_key],
+        outputs=[main_area, key_ok, key_status]
+    )
+
+    gemini_key.input(
+        fn=relock_on_change,
+        inputs=[gemini_key],
+        outputs=[main_area, key_ok, key_status]
+    )
 
     style.change(
         fn=show_style_hint,
@@ -1454,7 +1686,7 @@ with gr.Blocks(
         fn=generate_subtitle,
         inputs=[
             upload, language, script,
-            max_chars, max_duration, pause, beam_size
+            max_chars, max_duration, pause, beam_size, key_ok
         ],
         outputs=[download_btn, preview, status, base_name_state, lang_state],
         concurrency_limit=1
