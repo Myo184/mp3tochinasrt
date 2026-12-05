@@ -1765,6 +1765,24 @@ except Exception as exc:
         app.launch(share=False, **launch_options)
 
 
+def self_test():
+    """Print whether the website really answers locally and through the public link."""
+    targets = [("local", "http://127.0.0.1:7860/"), ("config", "http://127.0.0.1:7860/config")]
+    if links["gradio"]:
+        targets.append(("gradio-public", links["gradio"]))
+    for name, url in targets:
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(request, timeout=25) as reply:
+                body = reply.read(300000)
+                print(f"[စစ်ဆေးမှု] {name}: HTTP {reply.status} · {len(body)} bytes")
+        except Exception as error:
+            print(f"[စစ်ဆေးမှု] {name}: မအောင်မြင်ပါ -> {type(error).__name__}: {str(error)[:200]}")
+
+
+self_test()
+
+
 def show_colab_links():
     print("\nCloudflare:", links["cloudflare"] or "မရရှိသေးပါ")
     print("Gradio:", links["gradio"] or "မရရှိသေးပါ")
@@ -1783,17 +1801,30 @@ try:
         urllib.request.urlretrieve("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", cloudflared_path)
     os.chmod(cloudflared_path, 0o755)
     log_path = "/content/cloudflared.log"
-    with open(log_path, "w") as log_file:
-        cloudflare_process = subprocess.Popen([cloudflared_path, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7860"], stdout=log_file, stderr=subprocess.STDOUT)
-    for attempt in range(60):
-        time.sleep(2)
-        logs = Path(log_path).read_text(errors="replace")
-        match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", logs)
-        if match:
-            links["cloudflare"] = match.group(0)
+    logs = ""
+    for retry in range(6):
+        # Cloudflare quick tunnels often answer 429 (rate limit) on shared Colab IPs: retry.
+        with open(log_path, "w") as log_file:
+            cloudflare_process = subprocess.Popen(
+                [cloudflared_path, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7860"],
+                stdout=log_file, stderr=subprocess.STDOUT)
+        for attempt in range(30):
+            time.sleep(2)
+            logs = Path(log_path).read_text(errors="replace")
+            found = [u for u in re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", logs)
+                     if not u.startswith("https://api.")]
+            if found:
+                links["cloudflare"] = found[0]
+                break
+            if cloudflare_process.poll() is not None:
+                break
+        if links["cloudflare"]:
             break
-        if cloudflare_process.poll() is not None:
-            break
+        if cloudflare_process.poll() is None:
+            cloudflare_process.terminate()
+        wait_s = 20 * (retry + 1)
+        print(f"Cloudflare မရသေးပါ (အကြိမ် {retry + 1}/6) - {wait_s} စက္ကန့်စောင့်ပြီး ပြန်စမ်းမည်...")
+        time.sleep(wait_s)
     if not links["cloudflare"]:
         link_errors["cloudflare"] = True
         print(logs[-2000:])
