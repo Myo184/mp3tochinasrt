@@ -42,6 +42,7 @@ packages = [
     "nvidia-cublas-cu12",
     "nvidia-cudnn-cu12==9.*",
     "opencc-python-reimplemented",
+    "jieba",
     "pyannote.audio>=4,<5",
     "funasr",
     "qwen-asr"
@@ -245,7 +246,7 @@ def text_without_punctuation(text):
     return re.sub(r"""[\s，。！？；：、,.!?;:“”‘’「」『』【】（）"'()]+""", "", text)
 
 
-def predicted_sentence_ends(timed_words, predict_punctuation):
+def predicted_sentence_ends(timed_words, predict_punctuation, marks="。！？!?."):
     # Use predictions only as boundary hints. Preserve the original words.
     pieces = [text_without_punctuation(piece) for _, _, piece in timed_words]
     plain = "".join(pieces)
@@ -257,7 +258,7 @@ def predicted_sentence_ends(timed_words, predict_punctuation):
     offsets = set()
     offset = 0
     for char in punctuated:
-        if char in "。！？!?.":
+        if char in marks:
             offsets.add(offset)
         elif text_without_punctuation(char):
             offset += 1
@@ -270,16 +271,121 @@ def predicted_sentence_ends(timed_words, predict_punctuation):
     return ends
 
 
+# A clause break: , ; : 。 ！ ？ (full-width or ASCII) at the end of a piece.
+CLAUSE_END = re.compile(r"""[，、；：,;:。！？!?.]+[”’」』】）"']*$""")
+EDGE_PUNCT = re.compile(r"[，、；：,;:。.\s]+$")
+LEADING_PUNCT = re.compile(r"^[,.;:!?，。！？；、]")
+CLAUSE_MARKS = "，、；：,;:。！？!?."
+
+
+def piece_cap_ms(piece, compact):
+    """Longest believable spoken length of one aligned unit.
+
+    Forced aligners fill pauses by stretching the previous unit up to the next
+    one, so the end of a clause looks like it lasts until the next clause starts.
+    """
+    n = max(1, len(text_without_punctuation(piece)))
+    return 350 + 120 * n if compact else 600 + 100 * n
+
+
+def chinese_word_cuts(plain):
+    """Plain-character offsets that are real word boundaries (needs jieba)."""
+    try:
+        import jieba
+        cuts, offset = set(), 0
+        for token in jieba.lcut(plain, HMM=True):
+            offset += len(token)
+            cuts.add(offset)
+        return cuts
+    except Exception:
+        return None
+
+
+def split_clause(words, max_chars, max_span, compact, word_cuts=None):
+    """Split one clause into balanced, readable parts. Returns [(i, j), ...]."""
+    count = len(words)
+    sep = 0 if compact else 1
+    lens = [len(piece) for _, _, piece in words]
+    plain = [len(text_without_punctuation(piece)) for _, _, piece in words]
+    prefix = [0]
+    for value in plain:
+        prefix.append(prefix[-1] + value)
+
+    def length(i, j):
+        return sum(lens[i:j]) + sep * (j - i - 1)
+
+    def span(i, j):
+        return words[j - 1][1] - words[i][0]
+
+    total, duration = length(0, count), span(0, count)
+    need = max(1, math.ceil(total / max_chars), math.ceil(duration / max_span))
+    if need == 1 or count == 1:
+        return [(0, count)]
+
+    def cost(i, j, ideal):
+        value = (length(i, j) - ideal) ** 2
+        if prefix[j] - prefix[i] < 3:
+            value += 40                      # avoid one-or-two character orphans
+        if j < count:
+            gap = max(0, words[j][0] - words[j - 1][1])
+            value -= min(gap, 600) / 40      # prefer cutting where speech pauses
+            if word_cuts is not None and prefix[j] not in word_cuts:
+                value += 25                  # avoid cutting inside a word
+        return value
+
+    infinity = float("inf")
+    for parts in (need, need + 1):
+        if parts > count:
+            break
+        ideal = total / parts
+        table = [[infinity] * (count + 1) for _ in range(parts + 1)]
+        back = [[0] * (count + 1) for _ in range(parts + 1)]
+        table[0][0] = 0.0
+        for p in range(1, parts + 1):
+            for j in range(p, count + 1):
+                for i in range(p - 1, j):
+                    if table[p - 1][i] == infinity:
+                        continue
+                    if j - i > 1 and (length(i, j) > max_chars or span(i, j) > max_span):
+                        continue
+                    value = table[p - 1][i] + cost(i, j, ideal)
+                    if value < table[p][j]:
+                        table[p][j], back[p][j] = value, i
+        if table[parts][count] < infinity:
+            bounds, j = [], count
+            for p in range(parts, 0, -1):
+                i = back[p][j]
+                bounds.append((i, j))
+                j = i
+            return bounds[::-1]
+
+    # Nothing satisfies the limits (e.g. one huge word): fall back to equal parts.
+    cuts, running, goal = [0], 0, total / need
+    for index in range(count):
+        running += lens[index] + sep
+        if len(cuts) < need and running >= goal * len(cuts) and index + 1 < count:
+            cuts.append(index + 1)
+    cuts.append(count)
+    return list(zip(cuts, cuts[1:]))
+
+
 def build_captions(segments, normalize, compact, max_chars, max_duration,
                    pause_threshold, audio_duration, speaker_turns=(),
                    predict_punctuation=None):
-    """Group timestamped words without spreading text across estimated times."""
+    """Group timestamped words into captions that follow how the speech is phrased.
+
+    1. Hard breaks: clause punctuation, speaker change, real pause, predicted
+       sentence/clause end.
+    2. A clause that is too long is cut into balanced parts (never one orphan
+       character), preferring pauses and real word boundaries.
+    """
     captions = []
     fallback_count = 0
     turn_ends = [end for _, end, _ in speaker_turns]
     audio_end = round(audio_duration * 1000)
     max_span = round(max_duration * 1000)
     pause = round(pause_threshold * 1000)
+    break_pattern = CLAUSE_END if compact else SENTENCE_END
 
     def emit(start, end, text):
         if captions:
@@ -291,6 +397,21 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
                 return
             previous["end"] = min(previous["end"], start)
         captions.append({"start": start, "end": end, "text": text})
+
+    def join(pieces):
+        text = ""
+        for piece in pieces:
+            if not text or compact or LEADING_PUNCT.match(piece):
+                text += piece
+            else:
+                text += " " + piece
+        return text
+
+    def finish(text):
+        text = textwrap.fill(text, width=max_chars, break_long_words=compact)
+        if compact:
+            text = "\n".join(EDGE_PUNCT.sub("", line) for line in text.split("\n"))
+        return text.strip()
 
     for segment in segments:
         if not all(math.isfinite(t) for t in (segment.start, segment.end)):
@@ -314,56 +435,57 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
             if end < start or (timed_words and start < timed_words[-1][0]):
                 complete = False
                 break
+            end = min(end, start + piece_cap_ms(piece, compact))
             timed_words.append((start, end, piece))
 
         if not complete or not any(end > start for start, end, _ in timed_words):
             text = normalize(segment.text)
             if text:
                 # Segment-level timing is the only evidence for this phrase.
-                emit(lower, upper, textwrap.fill(text, width=max_chars,
-                                                break_long_words=compact))
+                emit(lower, upper, finish(text))
                 fallback_count += 1
             continue
 
-        predicted_ends = (
-            predicted_sentence_ends(timed_words, predict_punctuation)
-            if predict_punctuation else set()
-        )
-        text = ""
-        current_speaker = None
-        start = end = lower
+        predicted_ends = set()
+        if predict_punctuation:
+            native = any(CLAUSE_END.search(piece) for _, _, piece in timed_words)
+            marks = "。！？!?." if native or not compact else CLAUSE_MARKS
+            predicted_ends = predicted_sentence_ends(timed_words, predict_punctuation, marks)
+
+        clauses, current, current_speaker = [], [], None
         for index, (word_start, word_end, piece) in enumerate(timed_words):
+            current.append((word_start, word_end, piece))
             speaker = speaker_at(word_start, word_end, speaker_turns, turn_ends)
-            speaker_changed = (
-                speaker is not None and current_speaker is not None
-                and speaker != current_speaker
-            )
-            separator = "" if compact or re.match(r"^[,.;:!?，。！？；、]", piece) else " "
-            candidate = text + separator + piece if text else piece
-            split = text and end > start and word_start > start and (
-                word_start - end >= pause
-                or len(candidate) > max_chars
-                or word_end - start > max_span
-                or speaker_changed
-                or (SENTENCE_END.search(text) and not SENTENCE_END.fullmatch(piece))
-                or (index - 1 in predicted_ends and bool(text_without_punctuation(piece)))
-            )
-            if split and word_end > word_start:
-                emit(start, end, textwrap.fill(text, width=max_chars,
-                                               break_long_words=compact))
-                text = ""
-                current_speaker = None
             if speaker is not None:
                 current_speaker = speaker
-            if not text:
-                start, end, text = word_start, word_end, piece
-            else:
-                text = candidate
-                end = max(end, word_end)
+            if index + 1 == len(timed_words):
+                clauses.append(current)
+                break
+            next_start, next_end, next_piece = timed_words[index + 1]
+            next_has_text = bool(text_without_punctuation(next_piece))
+            next_speaker = speaker_at(next_start, next_end, speaker_turns, turn_ends)
+            hard_break = (
+                next_start - word_end >= pause
+                or (next_has_text and break_pattern.search(piece) is not None)
+                or (next_has_text and index in predicted_ends)
+                or (next_speaker is not None and current_speaker is not None
+                    and next_speaker != current_speaker)
+            )
+            if hard_break:
+                clauses.append(current)
+                current, current_speaker = [], None
 
-        if text and end > start:
-            emit(start, end, textwrap.fill(text, width=max_chars,
-                                           break_long_words=compact))
+        for clause in clauses:
+            plain = "".join(text_without_punctuation(piece) for _, _, piece in clause)
+            cuts = chinese_word_cuts(plain) if compact and len(plain) > 4 else None
+            for i, j in split_clause(clause, max_chars, max_span, compact, cuts):
+                part = clause[i:j]
+                text = finish(join([piece for _, _, piece in part]))
+                if not text:
+                    continue
+                start = part[0][0]
+                end = max(part[-1][1], start + 40)
+                emit(start, end, text)
 
     return captions, fallback_count
 
@@ -591,7 +713,59 @@ def qwen_words(result, offset, duration):
     return words
 
 
-def transcribe_qwen(file_path, language, progress):
+def plan_chunks(samples, sample_rate=16000, max_len=20.0):
+    """Cover the whole file in <=max_len windows, cutting at quiet points.
+
+    Silero VAD often rejects dialogue that sits on loud background music, which
+    silently drops whole stretches of speech. Here nothing is skipped except
+    true digital silence.
+    """
+    import numpy as np
+    hop = sample_rate // 50                         # 20 ms frames
+    count = len(samples) // hop
+    if count == 0:
+        return []
+    frames = np.asarray(samples[:count * hop], dtype=np.float32).reshape(count, hop)
+    rms = np.sqrt((frames ** 2).mean(axis=1))
+    smooth = np.convolve(rms, np.ones(5) / 5, mode="same")
+    loud = rms > 0.004
+    max_frames = int(max_len * 50)
+    chunks, pos = [], 0
+    while pos < count:
+        while pos < count and not loud[pos]:
+            pos += 1
+        if pos >= count:
+            break
+        end = min(count, pos + max_frames)
+        if end < count:
+            low = min(end - 1, max(pos + 8 * 50, end - 4 * 50))
+            end = low + int(np.argmin(smooth[low:end]))
+        if end - pos >= 15:                          # >= 0.3 s
+            chunks.append((pos * hop, end * hop))
+        pos = max(end, pos + 1)
+    return chunks
+
+
+def uncovered_gaps(captions, audio, sample_rate=16000, min_gap_ms=3000):
+    """Stretches >= min_gap_ms with sound but no caption (for the status report)."""
+    import numpy as np
+    hop = sample_rate // 10
+    count = len(audio) // hop
+    if count == 0:
+        return []
+    rms = np.sqrt((np.asarray(audio[:count * hop], dtype=np.float32)
+                   .reshape(count, hop) ** 2).mean(axis=1))
+    gaps, previous = [], 0
+    for cap in captions + [{"start": count * 100, "end": count * 100}]:
+        if cap["start"] - previous >= min_gap_ms:
+            lo, hi = previous // 100, cap["start"] // 100
+            if hi > lo and float(np.mean(rms[lo:hi] > 0.01)) > 0.5:
+                gaps.append((previous, cap["start"]))
+        previous = max(previous, cap["end"])
+    return gaps
+
+
+def transcribe_qwen(file_path, language, progress, full_coverage=True):
     from faster_whisper.audio import decode_audio
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -599,17 +773,20 @@ def transcribe_qwen(file_path, language, progress):
     sample_rate = 16000
     samples = decode_audio(file_path, sampling_rate=sample_rate)
     duration = len(samples) / sample_rate
-    speech = get_speech_timestamps(
-        samples, VadOptions(min_silence_duration_ms=350, speech_pad_ms=150,
-                            max_speech_duration_s=24), sampling_rate=sample_rate,
-    )
-    chunks = []
-    for span in speech:
-        start, end = span["start"], span["end"]
-        if chunks and start - chunks[-1][1] <= sample_rate and end - chunks[-1][0] <= 25 * sample_rate:
-            chunks[-1] = (chunks[-1][0], end)
-        else:
-            chunks.append((start, end))
+    if full_coverage:
+        chunks = plan_chunks(samples, sample_rate)
+    else:
+        speech = get_speech_timestamps(
+            samples, VadOptions(min_silence_duration_ms=350, speech_pad_ms=150,
+                                max_speech_duration_s=24), sampling_rate=sample_rate,
+        )
+        chunks = []
+        for span in speech:
+            start, end = span["start"], span["end"]
+            if chunks and start - chunks[-1][1] <= sample_rate and end - chunks[-1][0] <= 25 * sample_rate:
+                chunks[-1] = (chunks[-1][0], end)
+            else:
+                chunks.append((start, end))
 
     segments = []
     detected_languages = {}
@@ -638,14 +815,15 @@ def transcribe_qwen(file_path, language, progress):
     )
 
 
-def transcribe_audio(file_path, language, beam_size, choice, progress, notes):
+def transcribe_audio(file_path, language, beam_size, choice, progress, notes,
+                     full_coverage=True):
     engine = preferred_engine(choice, language)
     if engine == QWEN:
         if language is not None and language not in QWEN_LANGUAGES:
             raise ValueError("ဤဘာသာစကားအတွက် Whisper သို့မဟုတ် Auto ကို ရွေးပါ။")
         try:
             progress(desc="Qwen model ပြင်ဆင်နေသည်...")
-            segments, info = transcribe_qwen(file_path, language, progress)
+            segments, info = transcribe_qwen(file_path, language, progress, full_coverage)
             return segments, info, QWEN
         except Exception:
             if choice != AUTO:
@@ -657,7 +835,8 @@ def transcribe_audio(file_path, language, beam_size, choice, progress, notes):
     segments, info = model.transcribe(
         file_path, language=language, task="transcribe", beam_size=int(beam_size),
         temperature=0.0, word_timestamps=True, vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 250, "speech_pad_ms": 100},
+        vad_parameters={"threshold": 0.25 if full_coverage else 0.5,
+                        "min_silence_duration_ms": 250, "speech_pad_ms": 100},
         condition_on_previous_text=False,
     )
     progress(desc="Whisper · အသံဖမ်းနေသည်", phase="whisper", fraction=0.0)
@@ -673,6 +852,8 @@ def generate_subtitle(
     pause_threshold,
     beam_size,
     engine_choice,
+    full_coverage,
+    snap_edges,
     shift_s,
     progress
 ):
@@ -714,6 +895,7 @@ def generate_subtitle(
 
         segments, info, active_engine = transcribe_audio(
             file_path, selected_language, beam_size, engine_choice, progress, notes,
+            full_coverage,
         )
 
         detected_chinese = info.language in {"zh", "yue"}
@@ -771,18 +953,26 @@ def generate_subtitle(
         # TIMING CORRECTION (real speech edges + user offset)
         # ------------------------------------------------------------
         progress(desc="အချိန်ကိုက်ညီမှု စစ်ဆေးနေသည်...")
-        snapped = 0
         try:
             from faster_whisper.audio import decode_audio
             audio_samples = decode_audio(file_path, sampling_rate=16000)
-            spans = detect_speech_spans(audio_samples)
-            snapped = refine_captions(subtitles, spans)
-            fine = refine_edges_energy(subtitles, audio_samples)
-            notes.append(
-                f"VAD ညှိမှု: {snapped}/{len(subtitles)} · "
-                f"အသံပမာဏဖြင့် ၁၀ms အထိ တိကျညှိမှု: {fine} နေရာ")
+            if snap_edges:
+                spans = detect_speech_spans(audio_samples)
+                snapped = refine_captions(subtitles, spans)
+                fine = refine_edges_energy(subtitles, audio_samples)
+                notes.append(
+                    f"VAD ညှိမှု: {snapped}/{len(subtitles)} · "
+                    f"အသံပမာဏဖြင့် တိကျညှိမှု: {fine} နေရာ")
+            gaps = uncovered_gaps(subtitles, audio_samples)
+            if gaps:
+                listing = ", ".join(f"{format_time(a / 1000)}–{format_time(b / 1000)}"
+                                    for a, b in gaps[:8])
+                notes.append(f"⚠️ စာတန်းမပါသော အသံရှိနေသည့် နေရာ {len(gaps)} ခု "
+                             f"(စုစုပေါင်း {sum(b - a for a, b in gaps) / 1000:.0f} စက္ကန့်): {listing}")
+            else:
+                notes.append("စာတန်းမပါဘဲ အသံရှိနေသည့် ၃ စက္ကန့်အထက် နေရာ မရှိပါ။")
         except Exception as error:
-            notes.append(f"VAD အချိန်ညှိမှု မအောင်မြင်ပါ: {error}")
+            notes.append(f"အချိန်စစ်ဆေးမှု မအောင်မြင်ပါ: {error}")
         apply_offsets(subtitles, round(float(shift_s) * 1000), round(duration * 1000))
 
         # ------------------------------------------------------------
@@ -1154,6 +1344,14 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
 
             with gr.Group(elem_classes="card"):
                 gr.HTML('<div class="card-title">⏱️ အချိန်ကိုက်ညှိရန်</div>')
+                full_coverage = gr.Checkbox(
+                    value=True,
+                    label="အသံတစ်ခုလုံးကို ဖမ်းမည် (နောက်ခံတေးဂီတ ပါသောဖိုင်များအတွက် · စကားလွတ်မသွားစေရန်)"
+                )
+                snap_edges = gr.Checkbox(
+                    value=False,
+                    label="စာတန်းစ/ဆုံးကို အသံနှင့် ကပ်ညှိမည် (တေးဂီတမပါသော အသံသန့်ဖိုင်သာ)"
+                )
                 shift = gr.Slider(
                     -1.0, 1.0, value=0.0, step=0.05,
                     label="စာတန်းအားလုံး ရွှေ့ရန် (စက္ကန့်) · အနုတ် = စောစေ၊ အပေါင်း = နောက်ကျစေ"
@@ -1216,7 +1414,7 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
         inputs=[
             upload, language, script,
             max_chars, max_duration, pause, beam_size, engine_choice,
-            shift
+            full_coverage, snap_edges, shift
         ],
         outputs=[download_btn, preview, status, base_name_state, timing_status],
         concurrency_limit=1, show_progress="hidden"
