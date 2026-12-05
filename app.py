@@ -439,11 +439,64 @@ def refine_captions(captions, spans, max_shift_ms=600):
     return changed
 
 
-def apply_offsets(captions, lead_ms, shift_ms, audio_end_ms):
-    """Show captions slightly before the voice (lead) and apply a global shift."""
+def refine_edges_energy(captions, samples, sample_rate=16000,
+                        search_ms=200, gap_ms=120):
+    """Fine-tune speech-burst edges to ~10 ms using the audio energy itself."""
+    import numpy as np
+    hop = sample_rate // 100                       # 10 ms frames
+    count = len(samples) // hop
+    if count < 10 or not captions:
+        return 0
+    frames = np.asarray(samples[:count * hop], dtype=np.float32).reshape(count, hop)
+    rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
+    rms = np.convolve(rms, np.ones(3) / 3, mode="same")
+    search = search_ms // 10
+    changed = 0
+
+    def threshold(lo, hi):
+        window = rms[lo:hi]
+        floor = float(np.percentile(window, 10))
+        peak = float(window.max())
+        if peak < floor * 3 + 1e-4:                # no clear speech/silence contrast
+            return None
+        return floor + 0.15 * (peak - floor)
+
+    for index, cap in enumerate(captions):
+        previous_end = captions[index - 1]["end"] if index else None
+        next_start = captions[index + 1]["start"] if index + 1 < len(captions) else None
+
+        if previous_end is None or cap["start"] - previous_end >= gap_ms:
+            center = cap["start"] // 10
+            lo, hi = max(0, center - search), min(count, center + search)
+            limit = min(count, center + 40)
+            level = threshold(lo, max(hi, limit)) if hi > lo else None
+            if level is not None:
+                above = np.nonzero(rms[lo:hi] >= level)[0]
+                if len(above):
+                    new_start = (lo + int(above[0])) * 10
+                    if new_start < cap["end"] - 30:
+                        changed += new_start != cap["start"]
+                        cap["start"] = new_start
+
+        if next_start is None or next_start - cap["end"] >= gap_ms:
+            center = cap["end"] // 10
+            lo, hi = max(0, center - search), min(count, center + search)
+            level = threshold(max(0, lo - 40), hi) if hi > lo else None
+            if level is not None:
+                above = np.nonzero(rms[lo:hi] >= level)[0]
+                if len(above):
+                    new_end = (lo + int(above[-1]) + 1) * 10
+                    if new_end > cap["start"] + 30:
+                        changed += new_end != cap["end"]
+                        cap["end"] = new_end
+    return changed
+
+
+def apply_offsets(captions, shift_ms, audio_end_ms):
+    """Apply the user's global shift only. No automatic early display."""
     previous_end = 0
     for cap in captions:
-        start = max(previous_end, cap["start"] + shift_ms - lead_ms, 0)
+        start = max(previous_end, cap["start"] + shift_ms, 0)
         end = cap["end"] + shift_ms
         if audio_end_ms:
             end = min(end, audio_end_ms)
@@ -620,7 +673,6 @@ def generate_subtitle(
     pause_threshold,
     beam_size,
     engine_choice,
-    lead_s,
     shift_s,
     progress
 ):
@@ -722,13 +774,16 @@ def generate_subtitle(
         snapped = 0
         try:
             from faster_whisper.audio import decode_audio
-            spans = detect_speech_spans(decode_audio(file_path, sampling_rate=16000))
+            audio_samples = decode_audio(file_path, sampling_rate=16000)
+            spans = detect_speech_spans(audio_samples)
             snapped = refine_captions(subtitles, spans)
-            notes.append(f"VAD ဖြင့် စကားစ/ဆုံးချိန် ညှိထားသော စာတန်း: {snapped}/{len(subtitles)}")
+            fine = refine_edges_energy(subtitles, audio_samples)
+            notes.append(
+                f"VAD ညှိမှု: {snapped}/{len(subtitles)} · "
+                f"အသံပမာဏဖြင့် ၁၀ms အထိ တိကျညှိမှု: {fine} နေရာ")
         except Exception as error:
             notes.append(f"VAD အချိန်ညှိမှု မအောင်မြင်ပါ: {error}")
-        apply_offsets(subtitles, round(float(lead_s) * 1000),
-                      round(float(shift_s) * 1000), round(duration * 1000))
+        apply_offsets(subtitles, round(float(shift_s) * 1000), round(duration * 1000))
 
         # ------------------------------------------------------------
         # EXPORT SRT
@@ -1099,10 +1154,6 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
 
             with gr.Group(elem_classes="card"):
                 gr.HTML('<div class="card-title">⏱️ အချိန်ကိုက်ညှိရန်</div>')
-                lead = gr.Slider(
-                    0, 0.5, value=0.08, step=0.01,
-                    label="စာတန်းကို အသံမတိုင်မီ ကြိုပြမည့်ချိန် (စက္ကန့်)"
-                )
                 shift = gr.Slider(
                     -1.0, 1.0, value=0.0, step=0.05,
                     label="စာတန်းအားလုံး ရွှေ့ရန် (စက္ကန့်) · အနုတ် = စောစေ၊ အပေါင်း = နောက်ကျစေ"
@@ -1165,7 +1216,7 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
         inputs=[
             upload, language, script,
             max_chars, max_duration, pause, beam_size, engine_choice,
-            lead, shift
+            shift
         ],
         outputs=[download_btn, preview, status, base_name_state, timing_status],
         concurrency_limit=1, show_progress="hidden"
