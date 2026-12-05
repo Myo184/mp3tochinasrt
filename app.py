@@ -1752,7 +1752,7 @@ print("ဝဘ်ဆိုက် စတင်နေသည်...")
 app.queue(default_concurrency_limit=1)
 launch_options = dict(server_name="127.0.0.1", server_port=7860,
                       prevent_thread_lock=True, show_error=True,
-                      allowed_paths=[OUTPUT_FOLDER], quiet=True)
+                      allowed_paths=[OUTPUT_FOLDER], quiet=True, inline=False)
 try:
     app.launch(share=True, **launch_options)
     links["gradio"] = app.share_url
