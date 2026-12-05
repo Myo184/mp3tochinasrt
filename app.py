@@ -48,9 +48,75 @@ packages = [
     "qwen-asr"
 ]
 
-subprocess.check_call(
-    [sys.executable, "-m", "pip", "install", "-q"] + packages
-)
+
+
+def missing_requirements(requirements):
+    """Return only the requirements that are not already satisfied."""
+    from importlib import metadata
+    from packaging.requirements import Requirement
+    missing = []
+    for text in requirements:
+        try:
+            requirement = Requirement(text)
+            installed = metadata.version(requirement.name)
+            if requirement.specifier and not requirement.specifier.contains(
+                    installed, prereleases=True):
+                missing.append(text)
+        except Exception:
+            missing.append(text)
+    return missing
+
+
+def run_streaming(command, quiet_after=30):
+    """Run a command, show its output live, and print a heartbeat when silent."""
+    import threading
+    started = time.monotonic()
+    state = {"last": started, "done": False}
+
+    def heartbeat():
+        while not state["done"]:
+            time.sleep(5)
+            idle = time.monotonic() - state["last"]
+            if not state["done"] and idle >= quiet_after:
+                print(f"  ... still working ({time.monotonic() - started:.0f}s elapsed)",
+                      flush=True)
+                state["last"] = time.monotonic()
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+    process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in process.stdout:
+        line = line.rstrip()
+        if line:
+            state["last"] = time.monotonic()
+            print(f"  [{time.monotonic() - started:4.0f}s] {line[:150]}", flush=True)
+    code = process.wait()
+    state["done"] = True
+    return code
+
+
+def install_packages(requirements):
+    todo = missing_requirements(requirements)
+    if not todo:
+        print("All dependencies are already installed - skipping.")
+        return
+    print(f"{len(todo)} package(s) to install: {', '.join(todo)}")
+    print("First run normally takes several minutes (large CUDA/torch downloads).")
+    os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    code = run_streaming([sys.executable, "-m", "pip", "install", "-q", "uv"])
+    if code == 0:
+        print("Installing with uv (fast resolver)...")
+        code = run_streaming([sys.executable, "-m", "uv", "pip", "install",
+                              "--python", sys.executable] + todo)
+    if code != 0:
+        print("uv unavailable or failed - falling back to pip...")
+        code = run_streaming([sys.executable, "-m", "pip", "install",
+                              "--progress-bar", "off"] + todo)
+    if code != 0:
+        raise RuntimeError("Dependency installation failed (see the log above).")
+
+
+install_packages(packages)
 
 print("All dependencies installed!")
 
@@ -369,15 +435,103 @@ def split_clause(words, max_chars, max_span, compact, word_cuts=None):
     return list(zip(cuts, cuts[1:]))
 
 
+def spread_collapsed(words, compact):
+    """Aligners sometimes give several units the same instant. Spread such a run
+    over the free time before the next distinct onset (at most ~0.18 s per unit)."""
+    result, index = [], 0
+    while index < len(words):
+        end_index = index
+        while end_index + 1 < len(words) and words[end_index + 1][0] == words[index][0]:
+            end_index += 1
+        count = end_index - index + 1
+        if count == 1:
+            result.append(words[index])
+        else:
+            nxt = words[end_index + 1][0] if end_index + 1 < len(words) else None
+            start = words[index][0]
+            room = (nxt - start) if nxt is not None else count * 180
+            step = min(180 if compact else 250, room // count)
+            for offset in range(count):
+                begin = start + offset * step
+                piece = words[index + offset][2]
+                result.append((begin, begin + max(step, 1), piece))
+        index = end_index + 1
+    return result
+
+
+def effective_end(word, compact):
+    """End used to measure silence: aligner ends are often shorter than the sound."""
+    start, end, piece = word
+    floor = 150 * max(1, len(text_without_punctuation(piece))) if compact else 0
+    return max(end, start + floor)
+
+
+MERGEABLE_BREAKS = {"clause", "pause", "predicted"}
+
+
+def merge_orphans(clauses, max_chars, max_span, compact, sep, max_gap=1000):
+    """Attach one/two-character fragments to a neighbouring clause (never across
+    a sentence end or a speaker change, never over a long silence)."""
+    def plain_len(words):
+        return sum(len(text_without_punctuation(piece)) for _, _, piece in words)
+
+    def fits(words):
+        text_len = sum(len(piece) for _, _, piece in words) + sep * (len(words) - 1)
+        return text_len <= max_chars and words[-1][1] - words[0][0] <= int(max_span * 1.5)
+
+    index = 0
+    while index < len(clauses):
+        current = clauses[index]
+        if plain_len(current["words"]) > 2 or len(clauses) == 1:
+            index += 1
+            continue
+        options = []
+        if index > 0 and clauses[index - 1]["reason"] in MERGEABLE_BREAKS:
+            previous = clauses[index - 1]
+            gap = current["words"][0][0] - effective_end(previous["words"][-1], compact)
+            if gap <= max_gap and fits(previous["words"] + current["words"]):
+                options.append((gap, "previous"))
+        if index + 1 < len(clauses) and current["reason"] in MERGEABLE_BREAKS:
+            following = clauses[index + 1]
+            gap = following["words"][0][0] - effective_end(current["words"][-1], compact)
+            if gap <= max_gap and fits(current["words"] + following["words"]):
+                options.append((gap, "next"))
+        if not options:
+            index += 1
+            continue
+        options.sort()
+        if options[0][1] == "previous":
+            previous = clauses[index - 1]
+            previous["words"] = previous["words"] + current["words"]
+            previous["reason"] = current["reason"]
+            del clauses[index]
+        else:
+            following = clauses[index + 1]
+            following["words"] = current["words"] + following["words"]
+            del clauses[index]
+    return clauses
+
+
+def enforce_min_display(captions, min_ms, audio_end_ms):
+    """Very short captions cannot be read: extend them into free time only."""
+    for index, cap in enumerate(captions):
+        limit = captions[index + 1]["start"] if index + 1 < len(captions) else audio_end_ms
+        wanted = cap["start"] + min_ms
+        if cap["end"] < wanted:
+            cap["end"] = max(cap["end"], min(wanted, limit))
+    return captions
+
+
 def build_captions(segments, normalize, compact, max_chars, max_duration,
                    pause_threshold, audio_duration, speaker_turns=(),
                    predict_punctuation=None):
     """Group timestamped words into captions that follow how the speech is phrased.
 
-    1. Hard breaks: clause punctuation, speaker change, real pause, predicted
+    1. Hard breaks: clause punctuation, speaker change, a long pause, predicted
        sentence/clause end.
-    2. A clause that is too long is cut into balanced parts (never one orphan
-       character), preferring pauses and real word boundaries.
+    2. One/two-character fragments are attached to a neighbouring clause.
+    3. A clause that is too long is cut into balanced parts, preferring pauses
+       and real word boundaries.
     """
     captions = []
     fallback_count = 0
@@ -386,6 +540,7 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
     max_span = round(max_duration * 1000)
     pause = round(pause_threshold * 1000)
     break_pattern = CLAUSE_END if compact else SENTENCE_END
+    sep = 0 if compact else 1
 
     def emit(start, end, text):
         if captions:
@@ -435,7 +590,6 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
             if end < start or (timed_words and start < timed_words[-1][0]):
                 complete = False
                 break
-            end = min(end, start + piece_cap_ms(piece, compact))
             timed_words.append((start, end, piece))
 
         if not complete or not any(end > start for start, end, _ in timed_words):
@@ -445,6 +599,12 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
                 emit(lower, upper, finish(text))
                 fallback_count += 1
             continue
+
+        timed_words = spread_collapsed(timed_words, compact)
+        timed_words = [
+            (start, min(end, start + piece_cap_ms(piece, compact)), piece)
+            for start, end, piece in timed_words
+        ]
 
         predicted_ends = set()
         if predict_punctuation:
@@ -459,27 +619,33 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
             if speaker is not None:
                 current_speaker = speaker
             if index + 1 == len(timed_words):
-                clauses.append(current)
+                clauses.append({"words": current, "reason": "end"})
                 break
-            next_start, next_end, next_piece = timed_words[index + 1]
-            next_has_text = bool(text_without_punctuation(next_piece))
-            next_speaker = speaker_at(next_start, next_end, speaker_turns, turn_ends)
-            hard_break = (
-                next_start - word_end >= pause
-                or (next_has_text and break_pattern.search(piece) is not None)
-                or (next_has_text and index in predicted_ends)
-                or (next_speaker is not None and current_speaker is not None
-                    and next_speaker != current_speaker)
-            )
-            if hard_break:
-                clauses.append(current)
+            next_word = timed_words[index + 1]
+            next_has_text = bool(text_without_punctuation(next_word[2]))
+            next_speaker = speaker_at(next_word[0], next_word[1], speaker_turns, turn_ends)
+            reason = None
+            if (next_speaker is not None and current_speaker is not None
+                    and next_speaker != current_speaker):
+                reason = "speaker"
+            elif next_has_text and break_pattern.search(piece):
+                reason = "sentence" if SENTENCE_END.search(piece) else "clause"
+            elif next_has_text and index in predicted_ends:
+                reason = "predicted"
+            elif next_word[0] - effective_end(timed_words[index], compact) >= pause:
+                reason = "pause"
+            if reason:
+                clauses.append({"words": current, "reason": reason})
                 current, current_speaker = [], None
 
+        merge_orphans(clauses, max_chars, max_span, compact, sep)
+
         for clause in clauses:
-            plain = "".join(text_without_punctuation(piece) for _, _, piece in clause)
+            words = clause["words"]
+            plain = "".join(text_without_punctuation(piece) for _, _, piece in words)
             cuts = chinese_word_cuts(plain) if compact and len(plain) > 4 else None
-            for i, j in split_clause(clause, max_chars, max_span, compact, cuts):
-                part = clause[i:j]
+            for i, j in split_clause(words, max_chars, max_span, compact, cuts):
+                part = words[i:j]
                 text = finish(join([piece for _, _, piece in part]))
                 if not text:
                     continue
@@ -713,7 +879,7 @@ def qwen_words(result, offset, duration):
     return words
 
 
-def plan_chunks(samples, sample_rate=16000, max_len=20.0):
+def plan_chunks(samples, sample_rate=16000, max_len=12.0):
     """Cover the whole file in <=max_len windows, cutting at quiet points.
 
     Silero VAD often rejects dialogue that sits on loud background music, which
@@ -855,6 +1021,7 @@ def generate_subtitle(
     full_coverage,
     snap_edges,
     shift_s,
+    min_display_s,
     progress
 ):
 
@@ -973,6 +1140,7 @@ def generate_subtitle(
                 notes.append("စာတန်းမပါဘဲ အသံရှိနေသည့် ၃ စက္ကန့်အထက် နေရာ မရှိပါ။")
         except Exception as error:
             notes.append(f"အချိန်စစ်ဆေးမှု မအောင်မြင်ပါ: {error}")
+        enforce_min_display(subtitles, round(float(min_display_s) * 1000), round(duration * 1000))
         apply_offsets(subtitles, round(float(shift_s) * 1000), round(duration * 1000))
 
         # ------------------------------------------------------------
@@ -1334,8 +1502,8 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
                     label="စာတန်းတစ်ခု၏ အများဆုံးကြာချိန် (စက္ကန့်)"
                 )
                 pause = gr.Slider(
-                    0.2, 1.5, value=0.25, step=0.05,
-                    label="စကားရပ်နားချိန် (စက္ကန့်)"
+                    0.2, 1.5, value=0.6, step=0.05,
+                    label="စာတန်းခွဲမည့် ရပ်နားချိန် (စက္ကန့်) · ကော်မာ/ပုဒ်မ ရှိလျှင် အမြဲခွဲသည်"
                 )
                 beam_size = gr.Slider(
                     1, 10, value=5, step=1,
@@ -1351,6 +1519,10 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
                 snap_edges = gr.Checkbox(
                     value=False,
                     label="စာတန်းစ/ဆုံးကို အသံနှင့် ကပ်ညှိမည် (တေးဂီတမပါသော အသံသန့်ဖိုင်သာ)"
+                )
+                min_display = gr.Slider(
+                    0, 1.0, value=0.4, step=0.05,
+                    label="စာတန်းတစ်ခု အနည်းဆုံးပြချိန် (စက္ကန့်) · 0 = ပိတ်"
                 )
                 shift = gr.Slider(
                     -1.0, 1.0, value=0.0, step=0.05,
@@ -1414,7 +1586,7 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
         inputs=[
             upload, language, script,
             max_chars, max_duration, pause, beam_size, engine_choice,
-            full_coverage, snap_edges, shift
+            full_coverage, snap_edges, shift, min_display
         ],
         outputs=[download_btn, preview, status, base_name_state, timing_status],
         concurrency_limit=1, show_progress="hidden"
