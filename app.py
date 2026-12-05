@@ -368,6 +368,91 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
     return captions, fallback_count
 
 
+def detect_speech_spans(samples, sample_rate=16000):
+    """Fine-grained speech/silence map (ms) used to correct caption boundaries."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    spans = get_speech_timestamps(
+        samples,
+        VadOptions(threshold=0.4, min_speech_duration_ms=80,
+                   min_silence_duration_ms=150, speech_pad_ms=0),
+        sampling_rate=sample_rate,
+    )
+    return [(round(s["start"] * 1000 / sample_rate),
+             round(s["end"] * 1000 / sample_rate)) for s in spans]
+
+
+def refine_captions(captions, spans, max_shift_ms=600):
+    """Snap caption edges to the real speech onset/offset found by the VAD.
+
+    ASR word times (especially Whisper) can start late or stretch into silence.
+    - first caption of a speech burst  -> starts at the burst onset
+    - last caption of a speech burst   -> ends at the burst offset
+    - a caption edge sitting in silence -> pulled to the nearest speech edge
+    Returns the number of captions that were adjusted.
+    """
+    if not captions or not spans:
+        return 0
+    span_starts = [s for s, _ in spans]
+    span_ends = [e for _, e in spans]
+    claimed = set()
+    changed = 0
+
+    for index, cap in enumerate(captions):
+        original = (cap["start"], cap["end"])
+        start, end = original
+
+        k = bisect_right(span_starts, start) - 1
+        if k >= 0 and start < span_ends[k]:
+            if k not in claimed and start - span_starts[k] <= max_shift_ms:
+                start = span_starts[k]
+            claimed.add(k)
+        elif k + 1 < len(spans):
+            onset = span_starts[k + 1]
+            if onset - start <= max_shift_ms and onset < end:
+                start = onset
+                claimed.add(k + 1)
+
+        j = bisect_right(span_starts, end) - 1
+        if j >= 0:
+            if end <= span_ends[j]:
+                next_start = (captions[index + 1]["start"]
+                              if index + 1 < len(captions) else None)
+                last_in_burst = next_start is None or next_start >= span_ends[j]
+                if last_in_burst and span_ends[j] - end <= max_shift_ms:
+                    end = span_ends[j]
+            elif span_ends[j] > start:
+                end = span_ends[j]
+
+        if end - start < 30:
+            start, end = original
+        if (start, end) != original:
+            changed += 1
+        cap["start"], cap["end"] = start, end
+
+    for previous, cap in zip(captions, captions[1:]):
+        if cap["start"] <= previous["start"]:
+            cap["start"] = previous["start"] + 1
+        if previous["end"] > cap["start"]:
+            previous["end"] = cap["start"]
+        if cap["end"] <= cap["start"]:
+            cap["end"] = cap["start"] + 30
+    return changed
+
+
+def apply_offsets(captions, lead_ms, shift_ms, audio_end_ms):
+    """Show captions slightly before the voice (lead) and apply a global shift."""
+    previous_end = 0
+    for cap in captions:
+        start = max(previous_end, cap["start"] + shift_ms - lead_ms, 0)
+        end = cap["end"] + shift_ms
+        if audio_end_ms:
+            end = min(end, audio_end_ms)
+        end = max(end, start + 80)
+        cap["start"], cap["end"] = start, end
+        previous_end = end
+    return captions
+
+
 def write_srt(text, base_name):
     """Write SRT text to disk and return the path."""
     safe = re.sub(r"[^\w\-]+", "_", base_name).strip("_") or "subtitle"
@@ -520,7 +605,7 @@ def transcribe_audio(file_path, language, beam_size, choice, progress, notes):
         file_path, language=language, task="transcribe", beam_size=int(beam_size),
         temperature=0.0, word_timestamps=True, vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 250, "speech_pad_ms": 100},
-        condition_on_previous_text=True,
+        condition_on_previous_text=False,
     )
     progress(desc="Whisper · အသံဖမ်းနေသည်", phase="whisper", fraction=0.0)
     return segments, info, WHISPER
@@ -535,6 +620,8 @@ def generate_subtitle(
     pause_threshold,
     beam_size,
     engine_choice,
+    lead_s,
+    shift_s,
     progress
 ):
 
@@ -627,6 +714,21 @@ def generate_subtitle(
 
         if not subtitles:
             raise ValueError("ဖိုင်တွင် စကားပြောသံ မတွေ့ပါ။")
+
+        # ------------------------------------------------------------
+        # TIMING CORRECTION (real speech edges + user offset)
+        # ------------------------------------------------------------
+        progress(desc="အချိန်ကိုက်ညီမှု စစ်ဆေးနေသည်...")
+        snapped = 0
+        try:
+            from faster_whisper.audio import decode_audio
+            spans = detect_speech_spans(decode_audio(file_path, sampling_rate=16000))
+            snapped = refine_captions(subtitles, spans)
+            notes.append(f"VAD ဖြင့် စကားစ/ဆုံးချိန် ညှိထားသော စာတန်း: {snapped}/{len(subtitles)}")
+        except Exception as error:
+            notes.append(f"VAD အချိန်ညှိမှု မအောင်မြင်ပါ: {error}")
+        apply_offsets(subtitles, round(float(lead_s) * 1000),
+                      round(float(shift_s) * 1000), round(duration * 1000))
 
         # ------------------------------------------------------------
         # EXPORT SRT
@@ -995,6 +1097,17 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
                     label="အသံဖမ်းယူမှု ရှာဖွေမှုအဆင့် (Beam size)"
                 )
 
+            with gr.Group(elem_classes="card"):
+                gr.HTML('<div class="card-title">⏱️ အချိန်ကိုက်ညှိရန်</div>')
+                lead = gr.Slider(
+                    0, 0.5, value=0.08, step=0.01,
+                    label="စာတန်းကို အသံမတိုင်မီ ကြိုပြမည့်ချိန် (စက္ကန့်)"
+                )
+                shift = gr.Slider(
+                    -1.0, 1.0, value=0.0, step=0.05,
+                    label="စာတန်းအားလုံး ရွှေ့ရန် (စက္ကန့်) · အနုတ် = စောစေ၊ အပေါင်း = နောက်ကျစေ"
+                )
+
             generate_button = gr.Button(
                 "🚀  စာတန်းထိုး စတင်ထုတ်ယူရန်",
                 variant="primary",
@@ -1051,7 +1164,8 @@ with gr.Blocks(title="တရုတ်စာတန်းထိုး စတူဒ
         fn=generate_with_timer,
         inputs=[
             upload, language, script,
-            max_chars, max_duration, pause, beam_size, engine_choice
+            max_chars, max_duration, pause, beam_size, engine_choice,
+            lead, shift
         ],
         outputs=[download_btn, preview, status, base_name_state, timing_status],
         concurrency_limit=1, show_progress="hidden"
