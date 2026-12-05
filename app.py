@@ -1,5 +1,5 @@
 # ================================================================
-# CHINESE SUBTITLE STUDIO V8 - SHORT, SPEECH-TIMED CAPTIONS
+# CHINESE SUBTITLE STUDIO V9 - SHORT, SPEECH-TIMED CAPTIONS (NO BROKEN FRAGMENTS)
 # GOOGLE COLAB + TESLA T4 GPU + CUDA 12
 # WHISPER LARGE-V3 + CLOUDFLARE QUICK TUNNEL
 # ONE CELL - ONE RUN
@@ -26,7 +26,7 @@ import uuid
 from pathlib import Path
 
 print("=" * 65)
-print("CHINESE SUBTITLE STUDIO V8")
+print("CHINESE SUBTITLE STUDIO V9")
 print("=" * 65)
 
 # ================================================================
@@ -383,6 +383,8 @@ def split_clause(words, max_chars, max_span, compact, word_cuts=None):
     def span(i, j):
         return words[j - 1][1] - words[i][0]
 
+    if prefix[count] <= 8:
+        max_span = round(max_span * 1.5)     # short clause: keep it in one piece
     total, duration = length(0, count), span(0, count)
     need = max(1, math.ceil(total / max_chars), math.ceil(duration / max_span))
     if need == 1 or count == 1:
@@ -522,6 +524,87 @@ def enforce_min_display(captions, min_ms, audio_end_ms):
     return captions
 
 
+
+def closed_level(reason, last_piece):
+    """How firmly a caption's right edge ends a thought.
+    2 = sentence end / speaker change, 1 = soft (comma, pause, length cut),
+    0 = open: the text was cut mid-phrase (chunk boundary) and continues."""
+    if reason in ("speaker", "sentence"):
+        return 2
+    if reason in ("clause", "pause", "predicted"):
+        return 1
+    if SENTENCE_END.search(last_piece):
+        return 2
+    if CLAUSE_END.search(last_piece):
+        return 1
+    return 0
+
+
+def repair_fragments(captions, max_chars, max_span, compact):
+    """Global clean-up over the FINAL caption list (works across ASR chunks).
+
+    A caption of 1-2 characters (or 3-4 characters sitting right after an open,
+    mid-phrase cut) is almost never a real subtitle: it is half of a phrase that
+    a chunk/segment boundary or a short pause tore apart. Glue it to the
+    neighbour it belongs to, unless that boundary is a real sentence end /
+    speaker change, the gap is too long, or the result would be too long.
+    """
+    sep = "" if compact else " "
+    max_len = max_chars + 2
+    span_cap = max(int(max_span * 2), 3000)
+
+    def flat(cap):
+        return cap["text"].replace("\n", "") if compact else " ".join(cap["text"].split())
+
+    def plain_len(cap):
+        return len(text_without_punctuation(cap["text"]))
+
+    def option(a, b, size, side):
+        level = a["closed"]
+        if not ((size <= 2 and level <= 1) or (size <= 4 and level == 0)):
+            return None
+        gap = b["start"] - a["end"]
+        if gap > (3000 if size <= 2 else 1500) or (level == 1 and gap > 1000):
+            return None
+        if len(flat(a) + sep + flat(b)) > max_len or b["end"] - a["start"] > span_cap:
+            return None
+        return (level, gap, side)
+
+    merged_count = 0
+    index = 0
+    while index < len(captions):
+        cur = captions[index]
+        size = plain_len(cur)
+        options = []
+        if size <= 4:
+            if index + 1 < len(captions):
+                found = option(cur, captions[index + 1], size, "next")
+                if found:
+                    options.append(found)
+            if index > 0:
+                found = option(captions[index - 1], cur, size, "prev")
+                if found:
+                    options.append(found)
+        if not options:
+            index += 1
+            continue
+        options.sort()
+        side = options[0][2]
+        first, second = (cur, captions[index + 1]) if side == "next" else (captions[index - 1], cur)
+        joined = flat(first) + sep + flat(second)
+        text = textwrap.fill(joined, width=max_len, break_long_words=compact).strip()
+        if compact:
+            text = "\n".join(EDGE_PUNCT.sub("", line) for line in text.split("\n"))
+        start_index = index if side == "next" else index - 1
+        captions[start_index:start_index + 2] = [{
+            "start": first["start"], "end": max(first["end"], second["end"]),
+            "text": text, "closed": second["closed"],
+        }]
+        merged_count += 1
+        index = max(0, start_index - 1)
+    return merged_count
+
+
 def build_captions(segments, normalize, compact, max_chars, max_duration,
                    pause_threshold, audio_duration, speaker_turns=(),
                    predict_punctuation=None):
@@ -542,16 +625,17 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
     break_pattern = CLAUSE_END if compact else SENTENCE_END
     sep = 0 if compact else 1
 
-    def emit(start, end, text):
+    def emit(start, end, text, closed=1):
         if captions:
             previous = captions[-1]
             if start <= previous["start"]:
                 # Two groups with the same onset cannot be shown in sequence.
                 previous["text"] += "\n" + text
                 previous["end"] = max(previous["end"], end)
+                previous["closed"] = closed
                 return
             previous["end"] = min(previous["end"], start)
-        captions.append({"start": start, "end": end, "text": text})
+        captions.append({"start": start, "end": end, "text": text, "closed": closed})
 
     def join(pieces):
         text = ""
@@ -596,7 +680,7 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
             text = normalize(segment.text)
             if text:
                 # Segment-level timing is the only evidence for this phrase.
-                emit(lower, upper, finish(text))
+                emit(lower, upper, finish(text), closed_level("end", text))
                 fallback_count += 1
             continue
 
@@ -644,15 +728,20 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
             words = clause["words"]
             plain = "".join(text_without_punctuation(piece) for _, _, piece in words)
             cuts = chinese_word_cuts(plain) if compact and len(plain) > 4 else None
-            for i, j in split_clause(words, max_chars, max_span, compact, cuts):
+            parts = split_clause(words, max_chars, max_span, compact, cuts)
+            for number, (i, j) in enumerate(parts):
                 part = words[i:j]
                 text = finish(join([piece for _, _, piece in part]))
                 if not text:
                     continue
                 start = part[0][0]
                 end = max(part[-1][1], start + 40)
-                emit(start, end, text)
+                closed = (closed_level(clause["reason"], words[-1][2])
+                          if number == len(parts) - 1 else 1)
+                emit(start, end, text, closed)
 
+    # Final global pass: glue 1-2 character fragments (also across ASR chunks).
+    repair_fragments(captions, max_chars, max_span, compact)
     return captions, fallback_count
 
 
@@ -904,8 +993,16 @@ def plan_chunks(samples, sample_rate=16000, max_len=12.0):
             break
         end = min(count, pos + max_frames)
         if end < count:
-            low = min(end - 1, max(pos + 8 * 50, end - 4 * 50))
-            end = low + int(np.argmin(smooth[low:end]))
+            low = min(end - 1, max(pos + 8 * 50, end - 5 * 50))
+            window = smooth[low:end]
+            floor = float(window.min())
+            level = floor + 0.3 * (float(np.percentile(window, 60)) - floor) + 1e-9
+            best_len, best_mid, run = 0, None, 0
+            for offset, quiet in enumerate(window <= level):
+                run = run + 1 if quiet else 0
+                if run >= best_len and run >= 3:      # >= 60 ms of quiet; later wins ties
+                    best_len, best_mid = run, offset - run // 2
+            end = low + (best_mid if best_mid is not None else int(np.argmin(window)))
         if end - pos >= 15:                          # >= 0.3 s
             chunks.append((pos * hop, end * hop))
         pos = max(end, pos + 1)
@@ -1115,6 +1212,13 @@ def generate_subtitle(
 
         if not subtitles:
             raise ValueError("ဖိုင်တွင် စကားပြောသံ မတွေ့ပါ။")
+
+        leftovers = [c for c in subtitles
+                     if len(text_without_punctuation(c["text"])) <= 2 and c.get("closed", 1) <= 1]
+        if leftovers:
+            listing = ", ".join(format_time(c["start"] / 1000) for c in leftovers[:8])
+            notes.append(f"⚠️ စာလုံး ၂ လုံးအောက် စာတန်း {len(leftovers)} ခု ကျန်နေသည် "
+                         f"(ဘေးက စကားနှင့် ကွာလွန်း၍ ပေါင်း၍မရ - စစ်ကြည့်ပါ): {listing}")
 
         # ------------------------------------------------------------
         # TIMING CORRECTION (real speech edges + user offset)
