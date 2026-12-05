@@ -745,6 +745,37 @@ def build_captions(segments, normalize, compact, max_chars, max_duration,
     return captions, fallback_count
 
 
+WATERMARK = re.compile(
+    r"createdwith|withfree|freeversion|versionfor|noncommercial|forcommercialuse|subtitlesby|subtitledby|"
+    r"amara\.?org|thanksforwatching|thankyouforwatching|pleasesubscribe|"
+    r"字幕由|字幕志愿|请不吝点赞|明镜与点点|优优独播剧场")
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+
+def drop_watermarks(captions, chinese):
+    """Remove tool watermarks / ASR hallucinations ("Created with free version
+    for non-commercial use", "Subtitles by Amara.org", ...) and, for Chinese
+    audio, runs of 3+ captions made only of Latin letters."""
+    def key(cap):
+        return re.sub(r"[^a-z0-9\u4e00-\u9fff.]", "", cap["text"].lower())
+
+    drop = {i for i, cap in enumerate(captions) if WATERMARK.search(key(cap))}
+    if chinese:
+        run = []
+        for i, cap in enumerate(captions + [{"text": "中"}]):
+            latin_only = (not CJK.search(cap["text"])
+                          and len(re.findall(r"[A-Za-z]", cap["text"])) >= 3)
+            if latin_only:
+                run.append(i)
+                continue
+            if len(run) >= 3:
+                drop.update(run)
+            run = []
+    removed = [captions[i] for i in sorted(drop)]
+    captions[:] = [cap for i, cap in enumerate(captions) if i not in drop]
+    return removed
+
+
 def detect_speech_spans(samples, sample_rate=16000):
     """Fine-grained speech/silence map (ms) used to correct caption boundaries."""
     from faster_whisper.vad import VadOptions, get_speech_timestamps
@@ -1209,6 +1240,11 @@ def generate_subtitle(
             int(max_chars), max_duration, pause_threshold, duration,
             speaker_turns, predict_punctuation,
         )
+
+        removed = drop_watermarks(subtitles, detected_chinese)
+        if removed:
+            notes.append(f"Watermark / မလိုအပ်သော စာတန်း {len(removed)} ခု ဖယ်ရှားပြီး "
+                         f"({format_time(removed[0]['start'] / 1000)})")
 
         if not subtitles:
             raise ValueError("ဖိုင်တွင် စကားပြောသံ မတွေ့ပါ။")
